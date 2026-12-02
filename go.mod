@@ -60,6 +60,7 @@ replace (
 	github.com/external-secrets/external-secrets/providers/v1/pulumi => ./providers/v1/pulumi
 	github.com/external-secrets/external-secrets/providers/v1/scaleway => ./providers/v1/scaleway
 	github.com/external-secrets/external-secrets/providers/v1/secretserver => ./providers/v1/secretserver
+	github.com/external-secrets/external-secrets/providers/v1/selectel => ./providers/v1/selectel
 	github.com/external-secrets/external-secrets/providers/v1/senhasegura => ./providers/v1/senhasegura
 	github.com/external-secrets/external-secrets/providers/v1/vault => ./providers/v1/vault
 	github.com/external-secrets/external-secrets/providers/v1/volcengine => ./providers/v1/volcengine
@@ -124,6 +125,7 @@ require (
 	github.com/external-secrets/external-secrets/providers/v1/pulumi v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/scaleway v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/secretserver v0.0.0-20261109082346-f2947730475c
+	github.com/external-secrets/external-secrets/providers/v1/selectel v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/senhasegura v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/vault v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/volcengine v0.0.0-20261109082346-f2947730475c
@@ -371,6 +373,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/scaleway/scaleway-sdk-go v1.39.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
+	github.com/selectel/secretsmanager-go v0.0.0 // indirect
 	github.com/sethvargo/go-password v0.4.0 // indirect
 	github.com/shopspring/decimal v1.6.0 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect
@@ -442,5 +445,7 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 	software.sslmate.com/src/go-pkcs12 v0.7.4 // indirect
 )
+
+replace github.com/selectel/secretsmanager-go => ../sdk-secrets-manager
 
 replace k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad
