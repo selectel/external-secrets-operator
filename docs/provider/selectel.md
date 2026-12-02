@@ -31,8 +31,14 @@ password produces a new token on the next sync.
 | `auth.secretRef.password`  | Reference to the `Secret` key with the service user password. Required.                                          |
 | `authURL`                  | Keystone endpoint. Defaults to `https://cloud.api.selcloud.ru/identity/v3`.                                      |
 | `apiURL`                   | Secrets Manager endpoint. Defaults to the endpoint of the Selectel SDK.                                          |
+| `caBundle`                 | Base64 encoded PEM CA bundle used to verify the TLS certificates of `authURL` and `apiURL`. Optional.            |
+| `caProvider`               | Reads the CA bundle from a `Secret` or a `ConfigMap`. Optional.                                                  |
 
 For a `ClusterSecretStore`, set `namespace` in `username` and `password` references.
+
+Set `caBundle` or `caProvider` when `authURL` or `apiURL` points to an endpoint with a certificate issued by a private
+CA. The bundle replaces the system roots for both Keystone and Secrets Manager requests. For a `ClusterSecretStore`,
+`caProvider.namespace` is required. Requests to Keystone and Secrets Manager time out after 5 seconds.
 
 The store validation lists the secrets of the project, so the service user needs permission to do that.
 

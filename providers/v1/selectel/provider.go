@@ -19,6 +19,8 @@ package selectel
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -54,7 +56,7 @@ type newSecretsAPI func(token, apiURL string, httpClient *http.Client) (secretsA
 type Provider struct {
 	tokens    tokenSource
 	newAPI    newSecretsAPI
-	newHTTPFn func() (*http.Client, error)
+	newHTTPFn func(caBundle []byte) (*http.Client, error)
 }
 
 // sharedTokens is shared by all clients so that a token is reused across reconciliations.
@@ -94,6 +96,9 @@ func (p *Provider) ValidateStore(store esv1.GenericStore) (admission.Warnings, e
 	if spec.AccountID == "" {
 		return nil, fmt.Errorf(errMissingField, errors.New("accountID is required"))
 	}
+	if err := validateCAProvider(store, spec); err != nil {
+		return nil, err
+	}
 	for field, value := range map[string]string{"authURL": spec.AuthURL, "apiURL": spec.APIURL} {
 		if err := validateURL(field, value); err != nil {
 			return nil, err
@@ -111,6 +116,23 @@ func (p *Provider) ValidateStore(store esv1.GenericStore) (admission.Warnings, e
 		}
 	}
 	return nil, nil
+}
+
+func validateCAProvider(store esv1.GenericStore, spec *esv1.SelectelProvider) error {
+	if spec.CAProvider == nil {
+		return nil
+	}
+	switch store.GetKind() {
+	case esv1.ClusterSecretStoreKind:
+		if spec.CAProvider.Namespace == nil {
+			return fmt.Errorf(errMissingField, errors.New("caProvider.namespace is required for ClusterSecretStore"))
+		}
+	case esv1.SecretStoreKind:
+		if spec.CAProvider.Namespace != nil {
+			return fmt.Errorf(errMissingField, errors.New("caProvider.namespace must be empty with SecretStore"))
+		}
+	}
+	return nil
 }
 
 func validateURL(field, value string) error {
@@ -155,7 +177,11 @@ func (p *Provider) NewClient(
 		username:  username,
 		password:  password,
 	}
-	httpClient, err := p.newHTTPFn()
+	caBundle, err := fetchCABundle(ctx, spec, store.GetKind(), namespace, kube)
+	if err != nil {
+		return nil, fmt.Errorf(errMissingField, err)
+	}
+	httpClient, err := p.newHTTPFn(caBundle)
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
@@ -181,10 +207,39 @@ func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {
 	return spec.Provider.Selectel, nil
 }
 
-func newHTTPClient() (*http.Client, error) {
+// fetchCABundle returns the PEM bundle from caBundle or caProvider, nil if none is set.
+func fetchCABundle(
+	ctx context.Context, spec *esv1.SelectelProvider, storeKind, namespace string, kube client.Client,
+) ([]byte, error) {
+	if len(spec.CABundle) == 0 && spec.CAProvider == nil {
+		return nil, nil
+	}
+	ca, err := esutils.FetchCACertFromSource(ctx, esutils.CreateCertOpts{
+		CABundle:   spec.CABundle,
+		CAProvider: spec.CAProvider,
+		StoreKind:  storeKind,
+		Namespace:  namespace,
+		Client:     kube,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to read ca bundle: %w", err)
+	}
+	return ca, nil
+}
+
+// newHTTPClient builds the HTTP client for Keystone and Secrets Manager calls. A non-empty
+// caBundle replaces the system roots.
+func newHTTPClient(caBundle []byte) (*http.Client, error) {
 	transport, err := esutils.CloneDefaultHTTPTransport()
 	if err != nil {
 		return nil, fmt.Errorf("failed to build HTTP transport: %w", err)
+	}
+	if len(caBundle) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caBundle) {
+			return nil, errors.New("failed to append ca bundle")
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
 	return &http.Client{Transport: transport, Timeout: httpTimeout}, nil
 }

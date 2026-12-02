@@ -18,8 +18,10 @@ package selectel
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -134,6 +136,23 @@ func TestValidateStore(t *testing.T) {
 			return s
 		}()), errText: "auth.secretRef.username"},
 		{name: "cluster store without namespace", store: clusterStore(validSpec()), errText: "namespace"},
+		{name: "ca provider on store", store: secretStore(func() *esv1.SelectelProvider {
+			s := validSpec()
+			s.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt"}
+			return s
+		}())},
+		{name: "ca provider namespace on store", store: secretStore(func() *esv1.SelectelProvider {
+			s := validSpec()
+			s.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt", Namespace: &ns}
+			return s
+		}()), errText: "caProvider.namespace must be empty"},
+		{name: "ca provider without namespace on cluster store", store: clusterStore(func() *esv1.SelectelProvider {
+			s := validSpec()
+			s.Auth.SecretRef.Username.Namespace = &ns
+			s.Auth.SecretRef.Password.Namespace = &ns
+			s.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt"}
+			return s
+		}()), errText: "caProvider.namespace is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -182,7 +201,7 @@ func TestNewClient(t *testing.T) {
 			gotToken, gotURL = token, apiURL
 			return &fakeAPI{}, nil
 		},
-		newHTTPFn: func() (*http.Client, error) { return &http.Client{}, nil },
+		newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
 	}
 	spec := validSpec()
 	spec.APIURL = "https://sm.example.com/"
@@ -203,7 +222,7 @@ func TestNewClientErrors(t *testing.T) {
 		return &Provider{
 			tokens:    tokens,
 			newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
-			newHTTPFn: func() (*http.Client, error) { return &http.Client{}, nil },
+			newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
 		}
 	}
 	t.Run("missing credentials secret", func(t *testing.T) {
@@ -230,7 +249,7 @@ func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
 	provider := &Provider{
 		tokens:    newKeystoneTokenCache(),
 		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return api, nil },
-		newHTTPFn: func() (*http.Client, error) { return &http.Client{}, nil },
+		newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
 	}
 	spec := validSpec()
 	spec.AuthURL = ks.server.URL + "/v3"
@@ -253,8 +272,78 @@ func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
 	assert.EqualValues(t, 2, ks.calls.Load(), "after 401 the next client requests a new token")
 }
 
+// testCAPEM returns the PEM certificate of a throwaway TLS server.
+func testCAPEM(t *testing.T) []byte {
+	t.Helper()
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+}
+
 func TestHTTPClientHasTimeout(t *testing.T) {
-	httpClient, err := newHTTPClient()
+	httpClient, err := newHTTPClient(nil)
 	require.NoError(t, err)
 	assert.Equal(t, httpTimeout, httpClient.Timeout)
+}
+
+func TestHTTPClientTrustsCustomCA(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+
+	withoutCA, err := newHTTPClient(nil)
+	require.NoError(t, err)
+	resp, err := withoutCA.Get(server.URL) //nolint:bodyclose // the request fails, there is no body
+	require.ErrorContains(t, err, "certificate")
+	require.Nil(t, resp)
+
+	withCA, err := newHTTPClient(caPEM)
+	require.NoError(t, err)
+	resp, err = withCA.Get(server.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+	_, err = newHTTPClient([]byte("not a certificate"))
+	require.ErrorContains(t, err, "failed to append ca bundle")
+}
+
+func TestNewClientPassesCABundleToHTTPClient(t *testing.T) {
+	var gotCA []byte
+	provider := &Provider{
+		tokens: &recordingTokens{token: "tok"},
+		newAPI: func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
+		newHTTPFn: func(ca []byte) (*http.Client, error) {
+			gotCA = ca
+			return &http.Client{}, nil
+		},
+	}
+	inline := testCAPEM(t)
+	fromSecret := testCAPEM(t)
+	caSecret := &corev1.Secret{Data: map[string][]byte{"ca.crt": fromSecret}}
+	caSecret.Name = "ca"
+	caSecret.Namespace = testNamespace
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret(), caSecret).Build()
+
+	t.Run("caBundle", func(t *testing.T) {
+		spec := validSpec()
+		spec.CABundle = inline
+		_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+		require.NoError(t, err)
+		assert.Equal(t, inline, gotCA)
+	})
+	t.Run("caProvider", func(t *testing.T) {
+		spec := validSpec()
+		spec.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt"}
+		_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+		require.NoError(t, err)
+		assert.Equal(t, fromSecret, gotCA)
+	})
+	t.Run("none", func(t *testing.T) {
+		_, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
+		require.NoError(t, err)
+		assert.Empty(t, gotCA)
+	})
 }
