@@ -152,15 +152,17 @@ type recordingTokens struct {
 	token string
 	err   error
 
-	invalidated []credentials
+	invalidated []string
 }
 
-func (r *recordingTokens) Token(_ context.Context, creds credentials) (string, error) {
+func (r *recordingTokens) Token(_ context.Context, creds credentials, _ *http.Client) (string, error) {
 	r.got = creds
 	return r.token, r.err
 }
 
-func (r *recordingTokens) Invalidate(creds credentials) { r.invalidated = append(r.invalidated, creds) }
+func (r *recordingTokens) Invalidate(_ credentials, rejected string) {
+	r.invalidated = append(r.invalidated, rejected)
+}
 
 func credsSecret() *corev1.Secret {
 	secret := &corev1.Secret{
@@ -249,4 +251,10 @@ func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
 
 	newClient()
 	assert.EqualValues(t, 2, ks.calls.Load(), "after 401 the next client requests a new token")
+}
+
+func TestHTTPClientHasTimeout(t *testing.T) {
+	httpClient, err := newHTTPClient()
+	require.NoError(t, err)
+	assert.Equal(t, httpTimeout, httpClient.Timeout)
 }

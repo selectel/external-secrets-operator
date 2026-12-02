@@ -36,11 +36,15 @@ type fakeAPI struct {
 	getCalls   int
 	verCalls   int
 	listErr    error
+	getErr     error
 	getVersion uint64
 }
 
 func (f *fakeAPI) Get(_ context.Context, key string) (secrets.Secret, error) {
 	f.getCalls++
+	if f.getErr != nil {
+		return secrets.Secret{}, f.getErr
+	}
 	value, ok := f.secrets[key]
 	if !ok {
 		return secrets.Secret{}, secretsmanagererrors.Error{Err: secretsmanagererrors.ErrNotFoundStatusText, Desc: key}
@@ -176,4 +180,17 @@ func TestReadOnlyMethodsReturnSentinelError(t *testing.T) {
 	require.ErrorIs(t, err, errNotImplemented)
 	assert.Nil(t, all)
 	require.NoError(t, client.Close(ctx))
+}
+
+func TestGetSecretUnauthorizedInvalidatesToken(t *testing.T) {
+	invalidated := 0
+	client := &Client{
+		api:            &fakeAPI{getErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}},
+		onUnauthorized: func() { invalidated++ },
+	}
+
+	_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+
+	require.Error(t, err)
+	assert.Equal(t, 1, invalidated)
 }

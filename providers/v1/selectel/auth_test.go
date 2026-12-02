@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,7 +81,7 @@ func TestTokenRequestIsProjectScoped(t *testing.T) {
 	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
 	cache := newKeystoneTokenCache()
 
-	token, err := cache.Token(context.Background(), ks.creds("secret"))
+	token, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
 	assert.Equal(t, "token-1", token)
 
@@ -97,9 +98,9 @@ func TestTokenCacheHit(t *testing.T) {
 	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
 	cache := newKeystoneTokenCache()
 
-	first, err := cache.Token(context.Background(), ks.creds("secret"))
+	first, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
-	second, err := cache.Token(context.Background(), ks.creds("secret"))
+	second, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, first, second)
@@ -110,13 +111,13 @@ func TestTokenCacheMissOnChangedCredentials(t *testing.T) {
 	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
 	cache := newKeystoneTokenCache()
 
-	_, err := cache.Token(context.Background(), ks.creds("secret"))
+	_, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
-	_, err = cache.Token(context.Background(), ks.creds("rotated"))
+	_, err = cache.Token(context.Background(), ks.creds("rotated"), nil)
 	require.NoError(t, err)
 	other := ks.creds("secret")
 	other.projectID = "project-2"
-	_, err = cache.Token(context.Background(), other)
+	_, err = cache.Token(context.Background(), other, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, int32(3), ks.calls.Load())
@@ -128,18 +129,18 @@ func TestTokenCacheRefreshesNearExpiry(t *testing.T) {
 	now := time.Now()
 	cache.now = func() time.Time { return now }
 
-	first, err := cache.Token(context.Background(), ks.creds("secret"))
+	first, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
 
 	// Still outside the refresh margin: reused.
 	now = now.Add(time.Hour - tokenRefreshMargin - time.Minute)
-	_, err = cache.Token(context.Background(), ks.creds("secret"))
+	_, err = cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), ks.calls.Load())
 
 	// Inside the 5 minute margin before expires_at: a new token is requested.
 	now = now.Add(2 * time.Minute)
-	second, err := cache.Token(context.Background(), ks.creds("secret"))
+	second, err := cache.Token(context.Background(), ks.creds("secret"), nil)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), ks.calls.Load())
 	assert.NotEqual(t, first, second)
@@ -150,7 +151,7 @@ func TestTokenAuthFailure(t *testing.T) {
 	ks.status = http.StatusUnauthorized
 	cache := newKeystoneTokenCache()
 
-	_, err := cache.Token(context.Background(), ks.creds("wrong-password"))
+	_, err := cache.Token(context.Background(), ks.creds("wrong-password"), nil)
 	require.ErrorContains(t, err, "authentication failed")
 	assert.NotContains(t, err.Error(), "wrong-password")
 }
@@ -158,4 +159,73 @@ func TestTokenAuthFailure(t *testing.T) {
 func TestCacheKeyDoesNotContainPassword(t *testing.T) {
 	key := credentials{authURL: "u", accountID: "a", projectID: "p", username: "n", password: "hunter2"}.cacheKey()
 	assert.NotContains(t, key, "hunter2")
+}
+
+// hangingServer accepts requests and never answers until released.
+func hangingServer(t *testing.T) (url string, entered <-chan struct{}) {
+	t.Helper()
+	release := make(chan struct{})
+	enteredCh := make(chan struct{}, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		enteredCh <- struct{}{}
+		<-release
+	}))
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+	return server.URL + "/v3", enteredCh
+}
+
+func TestTokenTimesOutOnUnresponsiveKeystone(t *testing.T) {
+	authURL, _ := hangingServer(t)
+	creds := credentials{authURL: authURL, accountID: "a", projectID: "p", username: "u", password: "pw"}
+
+	start := time.Now()
+	_, err := newKeystoneTokenCache().Token(context.Background(), creds, &http.Client{Timeout: 100 * time.Millisecond})
+
+	require.ErrorContains(t, err, "authentication failed")
+	assert.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestHangingKeystoneDoesNotBlockOtherKeys(t *testing.T) {
+	hangingURL, entered := hangingServer(t)
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	cache := newKeystoneTokenCache()
+	hung := credentials{authURL: hangingURL, accountID: "a", projectID: "p", username: "u", password: "pw"}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = cache.Token(context.Background(), hung, &http.Client{Timeout: 2 * time.Second})
+	})
+	<-entered // the first request is in flight and holds its key lock
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	token, err := cache.Token(ctx, ks.creds("secret"), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	wg.Wait()
+}
+
+func TestInvalidateKeepsNewerToken(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	cache := newKeystoneTokenCache()
+	creds := ks.creds("secret")
+
+	first, err := cache.Token(context.Background(), creds, nil)
+	require.NoError(t, err)
+
+	cache.Invalidate(creds, first)
+	second, err := cache.Token(context.Background(), creds, nil)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+
+	// A late 401 for the old token must not drop the token issued after it.
+	cache.Invalidate(creds, first)
+	third, err := cache.Token(context.Background(), creds, nil)
+	require.NoError(t, err)
+	assert.Equal(t, second, third)
+	assert.EqualValues(t, 2, ks.calls.Load())
 }

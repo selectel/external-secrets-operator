@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/selectel/secretsmanager-go"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +36,10 @@ import (
 )
 
 const (
+	// httpTimeout bounds every Keystone and Secrets Manager call, so an unresponsive endpoint
+	// cannot hang the reconcile worker.
+	httpTimeout = 5 * time.Second
+
 	defaultAuthURL = "https://cloud.api.selcloud.ru/identity/v3"
 
 	errMissingField = "selectel provider: %w"
@@ -150,12 +155,11 @@ func (p *Provider) NewClient(
 		username:  username,
 		password:  password,
 	}
-	token, err := p.tokens.Token(ctx, creds)
+	httpClient, err := p.newHTTPFn()
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
-
-	httpClient, err := p.newHTTPFn()
+	token, err := p.tokens.Token(ctx, creds, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
@@ -163,7 +167,7 @@ func (p *Provider) NewClient(
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
-	return &Client{api: api, onUnauthorized: func() { p.tokens.Invalidate(creds) }}, nil
+	return &Client{api: api, onUnauthorized: func() { p.tokens.Invalidate(creds, token) }}, nil
 }
 
 func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {
@@ -182,7 +186,7 @@ func newHTTPClient() (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build HTTP transport: %w", err)
 	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: transport, Timeout: httpTimeout}, nil
 }
 
 func newSDKClient(token, apiURL string, httpClient *http.Client) (secretsAPI, error) {

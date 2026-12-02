@@ -52,9 +52,11 @@ func (c credentials) cacheKey() string {
 
 // tokenSource returns project-scoped Keystone tokens.
 type tokenSource interface {
-	Token(ctx context.Context, creds credentials) (string, error)
-	// Invalidate drops the cached token, e.g. after Keystone revoked it before expires_at.
-	Invalidate(creds credentials)
+	// Token returns a cached token or requests a new one through httpClient.
+	Token(ctx context.Context, creds credentials, httpClient *http.Client) (string, error)
+	// Invalidate drops the cached token of creds if it is still the rejected one,
+	// e.g. after Keystone revoked it before expires_at.
+	Invalidate(creds credentials, rejected string)
 }
 
 type cachedToken struct {
@@ -64,55 +66,93 @@ type cachedToken struct {
 
 // keystoneTokenCache issues Keystone tokens with the password grant and reuses them until
 // they are about to expire.
+//
+// The network call is made under a per-key lock only, so a hanging Keystone blocks
+// requests for the same credentials and never the ones for other stores.
 type keystoneTokenCache struct {
-	mu         sync.Mutex
-	tokens     map[string]cachedToken
-	now        func() time.Time
-	httpClient *http.Client
+	mu       sync.Mutex // guards tokens and issueLks; never held during a network call
+	tokens   map[string]cachedToken
+	issueLks map[string]*sync.Mutex
+	now      func() time.Time
 }
 
 func newKeystoneTokenCache() *keystoneTokenCache {
 	return &keystoneTokenCache{
-		tokens: map[string]cachedToken{},
-		now:    time.Now,
+		tokens:   map[string]cachedToken{},
+		issueLks: map[string]*sync.Mutex{},
+		now:      time.Now,
 	}
+}
+
+// fresh returns the cached token of key if it is not about to expire.
+func (k *keystoneTokenCache) fresh(key string) (string, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if cached, ok := k.tokens[key]; ok && k.now().Add(tokenRefreshMargin).Before(cached.expiresAt) {
+		return cached.id, true
+	}
+	return "", false
+}
+
+func (k *keystoneTokenCache) issueLock(key string) *sync.Mutex {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	lk, ok := k.issueLks[key]
+	if !ok {
+		lk = &sync.Mutex{}
+		k.issueLks[key] = lk
+	}
+	return lk
 }
 
 // Token returns a cached token or requests a new one from Keystone.
-func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials) (string, error) {
+func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpClient *http.Client) (string, error) {
 	key := creds.cacheKey()
+	if id, ok := k.fresh(key); ok {
+		return id, nil
+	}
 
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	lk := k.issueLock(key)
+	lk.Lock()
+	defer lk.Unlock()
 
-	if cached, ok := k.tokens[key]; ok && k.now().Add(tokenRefreshMargin).Before(cached.expiresAt) {
-		return cached.id, nil
+	// Another caller may have refreshed the token while this one waited for the lock.
+	if id, ok := k.fresh(key); ok {
+		return id, nil
 	}
 	// Drop an expired entry so a failed refresh does not leave a stale token behind.
+	k.mu.Lock()
 	delete(k.tokens, key)
+	k.mu.Unlock()
 
-	issued, err := k.issue(ctx, creds)
+	issued, err := k.issue(ctx, creds, httpClient)
 	if err != nil {
 		return "", err
 	}
+	k.mu.Lock()
 	k.tokens[key] = issued
+	k.mu.Unlock()
 	return issued.id, nil
 }
 
-// Invalidate drops the cached token of creds so the next Token call goes to Keystone.
-func (k *keystoneTokenCache) Invalidate(creds credentials) {
+// Invalidate drops the cached token of creds if it is the rejected one, so the next Token call goes
+// to Keystone. A newer token cached meanwhile by another caller is kept.
+func (k *keystoneTokenCache) Invalidate(creds credentials, rejected string) {
+	key := creds.cacheKey()
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	delete(k.tokens, creds.cacheKey())
+	if cached, ok := k.tokens[key]; ok && cached.id == rejected {
+		delete(k.tokens, key)
+	}
 }
 
-func (k *keystoneTokenCache) issue(ctx context.Context, creds credentials) (cachedToken, error) {
+func (k *keystoneTokenCache) issue(ctx context.Context, creds credentials, httpClient *http.Client) (cachedToken, error) {
 	providerClient, err := openstack.NewClient(creds.authURL)
 	if err != nil {
 		return cachedToken{}, fmt.Errorf("selectel keystone client: %w", err)
 	}
-	if k.httpClient != nil {
-		providerClient.HTTPClient = *k.httpClient
+	if httpClient != nil {
+		providerClient.HTTPClient = *httpClient
 	}
 	identity, err := openstack.NewIdentityV3(providerClient, gophercloud.EndpointOpts{})
 	if err != nil {
