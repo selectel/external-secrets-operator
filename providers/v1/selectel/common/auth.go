@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package selectel
+// Package common holds the code shared by the Selectel providers: Keystone tokens, HTTP client
+// and store validation.
+package common
 
 import (
 	"context"
@@ -35,29 +37,29 @@ import (
 // tokenRefreshMargin is how long before expires_at a cached token stops being reused.
 const tokenRefreshMargin = 5 * time.Minute
 
-// credentials identifies a project-scoped Keystone token request.
-type credentials struct {
-	authURL   string
-	accountID string
-	projectID string
-	username  string
-	password  string
+// Credentials identifies a project-scoped Keystone token request.
+type Credentials struct {
+	AuthURL   string
+	AccountID string
+	ProjectID string
+	Username  string
+	Password  string
 }
 
 // cacheKey never contains the plain password: only its hash takes part in the key,
 // so a changed password invalidates the cached token.
-func (c credentials) cacheKey() string {
-	sum := sha256.Sum256([]byte(c.password))
-	return strings.Join([]string{c.authURL, c.accountID, c.projectID, c.username, hex.EncodeToString(sum[:])}, "\x00")
+func (c Credentials) cacheKey() string {
+	sum := sha256.Sum256([]byte(c.Password))
+	return strings.Join([]string{c.AuthURL, c.AccountID, c.ProjectID, c.Username, hex.EncodeToString(sum[:])}, "\x00")
 }
 
-// tokenSource returns project-scoped Keystone tokens.
-type tokenSource interface {
+// TokenSource returns project-scoped Keystone tokens.
+type TokenSource interface {
 	// Token returns a cached token or requests a new one through httpClient.
-	Token(ctx context.Context, creds credentials, httpClient *http.Client) (string, error)
+	Token(ctx context.Context, creds Credentials, httpClient *http.Client) (string, error)
 	// Invalidate drops the cached token of creds if it is still the rejected one,
 	// e.g. after Keystone revoked it before expires_at.
-	Invalidate(creds credentials, rejected string)
+	Invalidate(creds Credentials, rejected string)
 }
 
 type cachedToken struct {
@@ -68,7 +70,7 @@ type cachedToken struct {
 // keystoneTokenCache issues Keystone tokens with the password grant and reuses them until
 // they are about to expire.
 //
-// Concurrent requests for the same credentials are coalesced by singleflight into one Keystone
+// Concurrent requests for the same Credentials are coalesced by singleflight into one Keystone
 // call that shares its result or error, so a failing or hanging Keystone is asked once rather than
 // once per waiting caller, and the call of one key never blocks the ones for other stores. The call
 // runs with the ctx of the caller that started it: if that ctx is canceled, every caller waiting
@@ -88,6 +90,14 @@ func newKeystoneTokenCache() *keystoneTokenCache {
 	}
 }
 
+// NewTokenCache returns an empty Keystone token cache.
+func NewTokenCache() TokenSource {
+	return newKeystoneTokenCache()
+}
+
+// SharedTokens is shared by all clients so that a token is reused across reconciliations.
+var SharedTokens = NewTokenCache()
+
 // fresh returns the cached token of key if it is not about to expire.
 func (k *keystoneTokenCache) fresh(key string) (string, bool) {
 	k.mu.Lock()
@@ -99,7 +109,7 @@ func (k *keystoneTokenCache) fresh(key string) (string, bool) {
 }
 
 // Token returns a cached token or requests a new one from Keystone.
-func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpClient *http.Client) (string, error) {
+func (k *keystoneTokenCache) Token(ctx context.Context, creds Credentials, httpClient *http.Client) (string, error) {
 	key := creds.cacheKey()
 	if id, ok := k.fresh(key); ok {
 		return id, nil
@@ -132,7 +142,7 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpC
 
 // Invalidate drops the cached token of creds if it is the rejected one, so the next Token call goes
 // to Keystone. A newer token cached meanwhile by another caller is kept.
-func (k *keystoneTokenCache) Invalidate(creds credentials, rejected string) {
+func (k *keystoneTokenCache) Invalidate(creds Credentials, rejected string) {
 	key := creds.cacheKey()
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -141,8 +151,8 @@ func (k *keystoneTokenCache) Invalidate(creds credentials, rejected string) {
 	}
 }
 
-func (k *keystoneTokenCache) issue(ctx context.Context, creds credentials, httpClient *http.Client) (cachedToken, error) {
-	providerClient, err := openstack.NewClient(creds.authURL)
+func (k *keystoneTokenCache) issue(ctx context.Context, creds Credentials, httpClient *http.Client) (cachedToken, error) {
+	providerClient, err := openstack.NewClient(creds.AuthURL)
 	if err != nil {
 		return cachedToken{}, fmt.Errorf("selectel keystone client: %w", err)
 	}
@@ -155,11 +165,11 @@ func (k *keystoneTokenCache) issue(ctx context.Context, creds credentials, httpC
 	}
 
 	result := tokens.Create(ctx, identity, &gophercloud.AuthOptions{
-		IdentityEndpoint: creds.authURL,
-		Username:         creds.username,
-		Password:         creds.password,
-		DomainName:       creds.accountID,
-		TenantID:         creds.projectID,
+		IdentityEndpoint: creds.AuthURL,
+		Username:         creds.Username,
+		Password:         creds.Password,
+		DomainName:       creds.AccountID,
+		TenantID:         creds.ProjectID,
 	})
 	token, err := result.Extract()
 	if err != nil {

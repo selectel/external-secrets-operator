@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package selectel
+package common
 
 import (
 	"context"
@@ -71,13 +71,13 @@ func newFakeKeystone(t *testing.T, expires func() time.Time) *fakeKeystone {
 	return ks
 }
 
-func (k *fakeKeystone) creds(password string) credentials {
-	return credentials{
-		authURL:   k.server.URL + "/v3",
-		accountID: "123456",
-		projectID: "project-1",
-		username:  "svc",
-		password:  password,
+func (k *fakeKeystone) creds(password string) Credentials {
+	return Credentials{
+		AuthURL:   k.server.URL + "/v3",
+		AccountID: "123456",
+		ProjectID: "project-1",
+		Username:  "svc",
+		Password:  password,
 	}
 }
 
@@ -120,7 +120,7 @@ func TestTokenCacheMissOnChangedCredentials(t *testing.T) {
 	_, err = cache.Token(context.Background(), ks.creds("rotated"), nil)
 	require.NoError(t, err)
 	other := ks.creds("secret")
-	other.projectID = "project-2"
+	other.ProjectID = "project-2"
 	_, err = cache.Token(context.Background(), other, nil)
 	require.NoError(t, err)
 
@@ -161,7 +161,7 @@ func TestTokenAuthFailure(t *testing.T) {
 }
 
 func TestCacheKeyDoesNotContainPassword(t *testing.T) {
-	key := credentials{authURL: "u", accountID: "a", projectID: "p", username: "n", password: "hunter2"}.cacheKey()
+	key := Credentials{AuthURL: "u", AccountID: "a", ProjectID: "p", Username: "n", Password: "hunter2"}.cacheKey()
 	assert.NotContains(t, key, "hunter2")
 }
 
@@ -183,7 +183,7 @@ func hangingServer(t *testing.T) (url string, entered <-chan struct{}) {
 
 func TestTokenTimesOutOnUnresponsiveKeystone(t *testing.T) {
 	authURL, _ := hangingServer(t)
-	creds := credentials{authURL: authURL, accountID: "a", projectID: "p", username: "u", password: "pw"}
+	creds := Credentials{AuthURL: authURL, AccountID: "a", ProjectID: "p", Username: "u", Password: "pw"}
 
 	start := time.Now()
 	_, err := newKeystoneTokenCache().Token(context.Background(), creds, &http.Client{Timeout: 100 * time.Millisecond})
@@ -196,7 +196,7 @@ func TestHangingKeystoneDoesNotBlockOtherKeys(t *testing.T) {
 	hangingURL, entered := hangingServer(t)
 	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
 	cache := newKeystoneTokenCache()
-	hung := credentials{authURL: hangingURL, accountID: "a", projectID: "p", username: "u", password: "pw"}
+	hung := Credentials{AuthURL: hangingURL, AccountID: "a", ProjectID: "p", Username: "u", Password: "pw"}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {

@@ -14,14 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package selectel
+package secretsmanager
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +36,7 @@ import (
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
+	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
 )
 
 const testNamespace = "default"
@@ -167,19 +171,19 @@ func TestValidateStore(t *testing.T) {
 }
 
 type recordingTokens struct {
-	got   credentials
+	got   common.Credentials
 	token string
 	err   error
 
 	invalidated []string
 }
 
-func (r *recordingTokens) Token(_ context.Context, creds credentials, _ *http.Client) (string, error) {
+func (r *recordingTokens) Token(_ context.Context, creds common.Credentials, _ *http.Client) (string, error) {
 	r.got = creds
 	return r.token, r.err
 }
 
-func (r *recordingTokens) Invalidate(_ credentials, rejected string) {
+func (r *recordingTokens) Invalidate(_ common.Credentials, rejected string) {
 	r.invalidated = append(r.invalidated, rejected)
 }
 
@@ -212,13 +216,13 @@ func TestNewClient(t *testing.T) {
 	assert.IsType(t, &Client{}, client)
 	assert.Equal(t, "tok", gotToken)
 	assert.Equal(t, "https://sm.example.com/", gotURL)
-	assert.Equal(t, credentials{
-		authURL: defaultAuthURL, accountID: "123456", projectID: "project-1", username: "svc", password: "pa55",
+	assert.Equal(t, common.Credentials{
+		AuthURL: "https://cloud.api.selcloud.ru/identity/v3", AccountID: "123456", ProjectID: "project-1", Username: "svc", Password: "pa55",
 	}, tokens.got)
 }
 
 func TestNewClientErrors(t *testing.T) {
-	newProvider := func(tokens tokenSource) *Provider {
+	newProvider := func(tokens common.TokenSource) *Provider {
 		return &Provider{
 			tokens:    tokens,
 			newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
@@ -244,15 +248,24 @@ func TestNewClientErrors(t *testing.T) {
 }
 
 func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
-	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(24 * time.Hour) })
+	var keystoneCalls atomic.Int32
+	keystone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Subject-Token", fmt.Sprintf("token-%d", keystoneCalls.Add(1)))
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": map[string]any{
+			"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+			"issued_at":  time.Now().UTC().Format(time.RFC3339),
+		}})
+	}))
+	t.Cleanup(keystone.Close)
 	api := &fakeAPI{listErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}}
 	provider := &Provider{
-		tokens:    newKeystoneTokenCache(),
+		tokens:    common.NewTokenCache(),
 		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return api, nil },
 		newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
 	}
 	spec := validSpec()
-	spec.AuthURL = ks.server.URL + "/v3"
+	spec.AuthURL = keystone.URL + "/v3"
 	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
 	newClient := func() esv1.SecretsClient {
 		client, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
@@ -262,14 +275,14 @@ func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
 
 	client := newClient()
 	newClient()
-	require.EqualValues(t, 1, ks.calls.Load(), "second client reuses the cached token")
+	require.EqualValues(t, 1, keystoneCalls.Load(), "second client reuses the cached token")
 
 	result, err := client.Validate()
 	require.Error(t, err)
 	assert.Equal(t, esv1.ValidationResultError, result)
 
 	newClient()
-	assert.EqualValues(t, 2, ks.calls.Load(), "after 401 the next client requests a new token")
+	assert.EqualValues(t, 2, keystoneCalls.Load(), "after 401 the next client requests a new token")
 }
 
 // testCAPEM returns the PEM certificate of a throwaway TLS server.
@@ -278,36 +291,6 @@ func testCAPEM(t *testing.T) []byte {
 	server := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-}
-
-func TestHTTPClientHasTimeout(t *testing.T) {
-	httpClient, err := newHTTPClient(nil)
-	require.NoError(t, err)
-	assert.Equal(t, httpTimeout, httpClient.Timeout)
-}
-
-func TestHTTPClientTrustsCustomCA(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(server.Close)
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-
-	withoutCA, err := newHTTPClient(nil)
-	require.NoError(t, err)
-	resp, err := withoutCA.Get(server.URL) //nolint:bodyclose // the request fails, there is no body
-	require.ErrorContains(t, err, "certificate")
-	require.Nil(t, resp)
-
-	withCA, err := newHTTPClient(caPEM)
-	require.NoError(t, err)
-	resp, err = withCA.Get(server.URL)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-
-	_, err = newHTTPClient([]byte("not a certificate"))
-	require.ErrorContains(t, err, "failed to append ca bundle")
 }
 
 func TestNewClientPassesCABundleToHTTPClient(t *testing.T) {

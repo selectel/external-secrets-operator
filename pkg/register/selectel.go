@@ -21,7 +21,7 @@ package register
 
 import (
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	selectel "github.com/external-secrets/external-secrets/providers/v1/selectel"
+	selectel "github.com/external-secrets/external-secrets/providers/v1/selectel/secretsmanager"
 )
 
 func init() {
