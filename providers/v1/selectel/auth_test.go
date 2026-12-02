@@ -38,6 +38,7 @@ type fakeKeystone struct {
 	expires func() time.Time
 	body    atomic.Value
 	status  int
+	gate    <-chan struct{} // when set, answers wait until it is closed
 }
 
 func newFakeKeystone(t *testing.T, expires func() time.Time) *fakeKeystone {
@@ -52,6 +53,9 @@ func newFakeKeystone(t *testing.T, expires func() time.Time) *fakeKeystone {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		ks.body.Store(body)
+		if ks.gate != nil {
+			<-ks.gate
+		}
 		if ks.status != http.StatusCreated {
 			w.WriteHeader(ks.status)
 			return
@@ -228,4 +232,93 @@ func TestInvalidateKeepsNewerToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, second, third)
 	assert.EqualValues(t, 2, ks.calls.Load())
+}
+
+func TestConcurrentCallsShareOneFailedKeystoneRequest(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	ks.status = http.StatusUnauthorized
+	release := make(chan struct{})
+	ks.gate = release
+	cache := newKeystoneTokenCache()
+	creds := ks.creds("wrong-password")
+
+	const callers = 5
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			_, err := cache.Token(context.Background(), creds, nil)
+			errs <- err
+		}()
+	}
+	// Let every caller join the flight before Keystone answers.
+	require.Eventually(t, func() bool { return ks.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	for range callers {
+		require.ErrorContains(t, <-errs, "authentication failed")
+	}
+	assert.EqualValues(t, 1, ks.calls.Load())
+}
+
+func TestWaiterLeavesOnContextCancelWithoutAbortingKeystoneRequest(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	release := make(chan struct{})
+	ks.gate = release
+	cache := newKeystoneTokenCache()
+	creds := ks.creds("secret")
+
+	type result struct {
+		token string
+		err   error
+	}
+	first := make(chan result, 1)
+	go func() {
+		token, err := cache.Token(context.Background(), creds, nil)
+		first <- result{token, err}
+	}()
+	require.Eventually(t, func() bool { return ks.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := cache.Token(ctx, creds, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), time.Second)
+
+	// The shared request is still alive and serves the caller that did not cancel.
+	close(release)
+	res := <-first
+	require.NoError(t, res.err)
+	assert.Equal(t, "token-1", res.token)
+	assert.EqualValues(t, 1, ks.calls.Load())
+}
+
+func TestStarterCancellationDoesNotFailOtherWaiters(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	release := make(chan struct{})
+	ks.gate = release
+	cache := newKeystoneTokenCache()
+	creds := ks.creds("secret")
+
+	starterCtx, cancelStarter := context.WithCancel(context.Background())
+	starterDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Token(starterCtx, creds, nil)
+		starterDone <- err
+	}()
+	require.Eventually(t, func() bool { return ks.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := cache.Token(context.Background(), creds, nil)
+		waiter <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancelStarter()
+	require.ErrorIs(t, <-starterDone, context.Canceled)
+
+	close(release)
+	require.NoError(t, <-waiter)
+	assert.EqualValues(t, 1, ks.calls.Load())
 }

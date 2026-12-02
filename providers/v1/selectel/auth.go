@@ -29,10 +29,15 @@ import (
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 	"github.com/gophercloud/gophercloud/v2/openstack/identity/v3/tokens"
+	"golang.org/x/sync/singleflight"
 )
 
 // tokenRefreshMargin is how long before expires_at a cached token stops being reused.
 const tokenRefreshMargin = 5 * time.Minute
+
+// defaultIssueTimeout bounds a Keystone call made with an http client that has no timeout of its
+// own, because the call is detached from the ctx of the callers.
+const defaultIssueTimeout = 30 * time.Second
 
 // credentials identifies a project-scoped Keystone token request.
 type credentials struct {
@@ -67,20 +72,21 @@ type cachedToken struct {
 // keystoneTokenCache issues Keystone tokens with the password grant and reuses them until
 // they are about to expire.
 //
-// The network call is made under a per-key lock only, so a hanging Keystone blocks
-// requests for the same credentials and never the ones for other stores.
+// Concurrent requests for the same credentials are coalesced by singleflight into one Keystone
+// call that shares its result or error, so a failing or hanging Keystone is asked once rather than
+// once per waiting caller. Waiters leave on their own ctx cancellation without aborting the shared
+// call, and the call of one key never blocks the ones for other stores.
 type keystoneTokenCache struct {
-	mu       sync.Mutex // guards tokens and issueLks; never held during a network call
-	tokens   map[string]cachedToken
-	issueLks map[string]*sync.Mutex
-	now      func() time.Time
+	mu     sync.Mutex // guards tokens; never held during a network call
+	tokens map[string]cachedToken
+	issues singleflight.Group
+	now    func() time.Time
 }
 
 func newKeystoneTokenCache() *keystoneTokenCache {
 	return &keystoneTokenCache{
-		tokens:   map[string]cachedToken{},
-		issueLks: map[string]*sync.Mutex{},
-		now:      time.Now,
+		tokens: map[string]cachedToken{},
+		now:    time.Now,
 	}
 }
 
@@ -94,17 +100,6 @@ func (k *keystoneTokenCache) fresh(key string) (string, bool) {
 	return "", false
 }
 
-func (k *keystoneTokenCache) issueLock(key string) *sync.Mutex {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	lk, ok := k.issueLks[key]
-	if !ok {
-		lk = &sync.Mutex{}
-		k.issueLks[key] = lk
-	}
-	return lk
-}
-
 // Token returns a cached token or requests a new one from Keystone.
 func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpClient *http.Client) (string, error) {
 	key := creds.cacheKey()
@@ -112,27 +107,43 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpC
 		return id, nil
 	}
 
-	lk := k.issueLock(key)
-	lk.Lock()
-	defer lk.Unlock()
+	// The shared call must outlive the cancellation of the caller that happened to start it:
+	// the other waiters still need its result.
+	issueCtx := context.WithoutCancel(ctx)
+	ch := k.issues.DoChan(key, func() (any, error) {
+		// A previous call may have cached the token between the fresh check above and this call.
+		if id, ok := k.fresh(key); ok {
+			return id, nil
+		}
+		// Drop an expired entry so a failed refresh does not leave a stale token behind.
+		k.mu.Lock()
+		delete(k.tokens, key)
+		k.mu.Unlock()
 
-	// Another caller may have refreshed the token while this one waited for the lock.
-	if id, ok := k.fresh(key); ok {
-		return id, nil
-	}
-	// Drop an expired entry so a failed refresh does not leave a stale token behind.
-	k.mu.Lock()
-	delete(k.tokens, key)
-	k.mu.Unlock()
+		if httpClient == nil || httpClient.Timeout == 0 {
+			var cancel context.CancelFunc
+			issueCtx, cancel = context.WithTimeout(issueCtx, defaultIssueTimeout)
+			defer cancel()
+		}
+		issued, err := k.issue(issueCtx, creds, httpClient)
+		if err != nil {
+			return "", err
+		}
+		k.mu.Lock()
+		k.tokens[key] = issued
+		k.mu.Unlock()
+		return issued.id, nil
+	})
 
-	issued, err := k.issue(ctx, creds, httpClient)
-	if err != nil {
-		return "", err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	k.mu.Lock()
-	k.tokens[key] = issued
-	k.mu.Unlock()
-	return issued.id, nil
 }
 
 // Invalidate drops the cached token of creds if it is the rejected one, so the next Token call goes
