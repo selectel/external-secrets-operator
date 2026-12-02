@@ -35,10 +35,6 @@ import (
 // tokenRefreshMargin is how long before expires_at a cached token stops being reused.
 const tokenRefreshMargin = 5 * time.Minute
 
-// defaultIssueTimeout bounds a Keystone call made with an http client that has no timeout of its
-// own, because the call is detached from the ctx of the callers.
-const defaultIssueTimeout = 30 * time.Second
-
 // credentials identifies a project-scoped Keystone token request.
 type credentials struct {
 	authURL   string
@@ -74,8 +70,10 @@ type cachedToken struct {
 //
 // Concurrent requests for the same credentials are coalesced by singleflight into one Keystone
 // call that shares its result or error, so a failing or hanging Keystone is asked once rather than
-// once per waiting caller. Waiters leave on their own ctx cancellation without aborting the shared
-// call, and the call of one key never blocks the ones for other stores.
+// once per waiting caller, and the call of one key never blocks the ones for other stores. The call
+// runs with the ctx of the caller that started it: if that ctx is canceled, every caller waiting
+// for the same key gets the error and retries on its next reconcile. The Keystone call is bounded by
+// the timeout of the http client.
 type keystoneTokenCache struct {
 	mu     sync.Mutex // guards tokens; never held during a network call
 	tokens map[string]cachedToken
@@ -107,10 +105,7 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpC
 		return id, nil
 	}
 
-	// The shared call must outlive the cancellation of the caller that happened to start it:
-	// the other waiters still need its result.
-	issueCtx := context.WithoutCancel(ctx)
-	ch := k.issues.DoChan(key, func() (any, error) {
+	token, err, _ := k.issues.Do(key, func() (any, error) {
 		// A previous call may have cached the token between the fresh check above and this call.
 		if id, ok := k.fresh(key); ok {
 			return id, nil
@@ -120,12 +115,7 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpC
 		delete(k.tokens, key)
 		k.mu.Unlock()
 
-		if httpClient == nil || httpClient.Timeout == 0 {
-			var cancel context.CancelFunc
-			issueCtx, cancel = context.WithTimeout(issueCtx, defaultIssueTimeout)
-			defer cancel()
-		}
-		issued, err := k.issue(issueCtx, creds, httpClient)
+		issued, err := k.issue(ctx, creds, httpClient)
 		if err != nil {
 			return "", err
 		}
@@ -134,16 +124,10 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials, httpC
 		k.mu.Unlock()
 		return issued.id, nil
 	})
-
-	select {
-	case res := <-ch:
-		if res.Err != nil {
-			return "", res.Err
-		}
-		return res.Val.(string), nil
-	case <-ctx.Done():
-		return "", ctx.Err()
+	if err != nil {
+		return "", err
 	}
+	return token.(string), nil
 }
 
 // Invalidate drops the cached token of creds if it is the rejected one, so the next Token call goes
