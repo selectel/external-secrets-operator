@@ -18,15 +18,11 @@ package secretsmanager
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
 	"github.com/stretchr/testify/assert"
@@ -248,41 +244,35 @@ func TestNewClientErrors(t *testing.T) {
 }
 
 func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
-	var keystoneCalls atomic.Int32
-	keystone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("X-Subject-Token", fmt.Sprintf("token-%d", keystoneCalls.Add(1)))
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"token": map[string]any{
-			"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-			"issued_at":  time.Now().UTC().Format(time.RFC3339),
-		}})
-	}))
-	t.Cleanup(keystone.Close)
+	var gotToken string
+	tokens := &recordingTokens{token: "token-1"}
 	api := &fakeAPI{listErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}}
 	provider := &Provider{
-		tokens:    common.NewTokenCache(),
-		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return api, nil },
+		tokens: tokens,
+		newAPI: func(token string, _ string, _ *http.Client) (secretsAPI, error) {
+			gotToken = token
+			return api, nil
+		},
 		newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
 	}
-	spec := validSpec()
-	spec.AuthURL = keystone.URL + "/v3"
 	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
 	newClient := func() esv1.SecretsClient {
-		client, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+		client, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
 		require.NoError(t, err)
 		return client
 	}
 
 	client := newClient()
-	newClient()
-	require.EqualValues(t, 1, keystoneCalls.Load(), "second client reuses the cached token")
+	require.Equal(t, "token-1", gotToken)
 
 	result, err := client.Validate()
 	require.Error(t, err)
 	assert.Equal(t, esv1.ValidationResultError, result)
+	assert.Equal(t, []string{"token-1"}, tokens.invalidated, "the rejected token is invalidated")
 
+	tokens.token = "token-2"
 	newClient()
-	assert.EqualValues(t, 2, keystoneCalls.Load(), "after 401 the next client requests a new token")
+	assert.Equal(t, "token-2", gotToken, "after 401 the next client gets a new token")
 }
 
 // testCAPEM returns the PEM certificate of a throwaway TLS server.

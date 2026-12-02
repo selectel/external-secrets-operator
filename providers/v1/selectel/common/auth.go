@@ -90,13 +90,13 @@ func newKeystoneTokenCache() *keystoneTokenCache {
 	}
 }
 
-// NewTokenCache returns an empty Keystone token cache.
-func NewTokenCache() TokenSource {
-	return newKeystoneTokenCache()
-}
+// sharedTokens is shared by all clients so that a token is reused across reconciliations.
+var sharedTokens = newKeystoneTokenCache()
 
-// SharedTokens is shared by all clients so that a token is reused across reconciliations.
-var SharedTokens = NewTokenCache()
+// Tokens returns the token source shared by all clients.
+func Tokens() TokenSource {
+	return sharedTokens
+}
 
 // fresh returns the cached token of key if it is not about to expire.
 func (k *keystoneTokenCache) fresh(key string) (string, bool) {

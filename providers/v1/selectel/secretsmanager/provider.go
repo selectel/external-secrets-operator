@@ -47,7 +47,7 @@ type Provider struct {
 
 // NewProvider constructs a new Selectel provider.
 func NewProvider() esv1.Provider {
-	return &Provider{tokens: common.SharedTokens, newAPI: newSDKClient, newHTTPFn: common.NewHTTPClient}
+	return &Provider{tokens: common.Tokens(), newAPI: newSDKClient, newHTTPFn: common.NewHTTPClient}
 }
 
 // ProviderSpec returns a sample Selectel provider spec.
