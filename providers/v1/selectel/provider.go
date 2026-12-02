@@ -143,13 +143,14 @@ func (p *Provider) NewClient(
 	if authURL == "" {
 		authURL = defaultAuthURL
 	}
-	token, err := p.tokens.Token(ctx, credentials{
+	creds := credentials{
 		authURL:   authURL,
 		accountID: spec.AccountID,
 		projectID: spec.ProjectID,
 		username:  username,
 		password:  password,
-	})
+	}
+	token, err := p.tokens.Token(ctx, creds)
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
@@ -162,7 +163,7 @@ func (p *Provider) NewClient(
 	if err != nil {
 		return nil, fmt.Errorf(errMissingField, err)
 	}
-	return &Client{api: api}, nil
+	return &Client{api: api, onUnauthorized: func() { p.tokens.Invalidate(creds) }}, nil
 }
 
 func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {

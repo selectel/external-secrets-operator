@@ -60,6 +60,16 @@ type secretsAPI interface {
 // Client is a read-only Selectel Secrets Manager client.
 type Client struct {
 	api secretsAPI
+	// onUnauthorized drops the cached token when the API rejects it; may be nil.
+	onUnauthorized func()
+}
+
+// checkAuth drops the cached token if the API answered 401: the token may have been revoked
+// before its expiry, and reusing it would fail every sync until it expires.
+func (c *Client) checkAuth(err error) {
+	if c.onUnauthorized != nil && errors.Is(err, secretsmanagererrors.ErrAuthTokenUnathorized) {
+		c.onUnauthorized()
+	}
 }
 
 // GetSecret returns the secret value, or one JSON property of it.
@@ -119,6 +129,7 @@ func (c *Client) fetch(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef
 		metrics.ObserveAPICall(ProviderSelectel, CallSelectelGetVer, err)
 	}
 	if err != nil {
+		c.checkAuth(err)
 		if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
 			return nil, esv1.NoSecretErr
 		}
@@ -136,6 +147,7 @@ func (c *Client) Validate() (esv1.ValidationResult, error) {
 	_, err := c.api.List(context.Background())
 	metrics.ObserveAPICall(ProviderSelectel, CallSelectelListKeys, err)
 	if err != nil {
+		c.checkAuth(err)
 		return esv1.ValidationResultError, fmt.Errorf("selectel: failed to list secrets: %w", err)
 	}
 	return esv1.ValidationResultReady, nil

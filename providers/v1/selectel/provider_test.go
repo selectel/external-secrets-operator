@@ -21,7 +21,9 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
+	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -149,12 +151,16 @@ type recordingTokens struct {
 	got   credentials
 	token string
 	err   error
+
+	invalidated []credentials
 }
 
 func (r *recordingTokens) Token(_ context.Context, creds credentials) (string, error) {
 	r.got = creds
 	return r.token, r.err
 }
+
+func (r *recordingTokens) Invalidate(creds credentials) { r.invalidated = append(r.invalidated, creds) }
 
 func credsSecret() *corev1.Secret {
 	secret := &corev1.Secret{
@@ -214,4 +220,33 @@ func TestNewClientErrors(t *testing.T) {
 		_, err := newProvider(&recordingTokens{}).NewClient(context.Background(), &esv1.SecretStore{}, nil, testNamespace)
 		require.ErrorContains(t, err, "provider selectel is nil")
 	})
+}
+
+func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(24 * time.Hour) })
+	api := &fakeAPI{listErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}}
+	provider := &Provider{
+		tokens:    newKeystoneTokenCache(),
+		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return api, nil },
+		newHTTPFn: func() (*http.Client, error) { return &http.Client{}, nil },
+	}
+	spec := validSpec()
+	spec.AuthURL = ks.server.URL + "/v3"
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
+	newClient := func() esv1.SecretsClient {
+		client, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+		require.NoError(t, err)
+		return client
+	}
+
+	client := newClient()
+	newClient()
+	require.EqualValues(t, 1, ks.calls.Load(), "second client reuses the cached token")
+
+	result, err := client.Validate()
+	require.Error(t, err)
+	assert.Equal(t, esv1.ValidationResultError, result)
+
+	newClient()
+	assert.EqualValues(t, 2, ks.calls.Load(), "after 401 the next client requests a new token")
 }

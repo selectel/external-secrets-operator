@@ -53,6 +53,8 @@ func (c credentials) cacheKey() string {
 // tokenSource returns project-scoped Keystone tokens.
 type tokenSource interface {
 	Token(ctx context.Context, creds credentials) (string, error)
+	// Invalidate drops the cached token, e.g. after Keystone revoked it before expires_at.
+	Invalidate(creds credentials)
 }
 
 type cachedToken struct {
@@ -95,6 +97,13 @@ func (k *keystoneTokenCache) Token(ctx context.Context, creds credentials) (stri
 	}
 	k.tokens[key] = issued
 	return issued.id, nil
+}
+
+// Invalidate drops the cached token of creds so the next Token call goes to Keystone.
+func (k *keystoneTokenCache) Invalidate(creds credentials) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.tokens, creds.cacheKey())
 }
 
 func (k *keystoneTokenCache) issue(ctx context.Context, creds credentials) (cachedToken, error) {
