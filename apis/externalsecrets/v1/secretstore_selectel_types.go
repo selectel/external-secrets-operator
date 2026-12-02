@@ -40,6 +40,14 @@ type SelectelProvider struct {
 
 	// Auth contains the references to the service user credentials.
 	Auth SelectelAuth `json:"auth"`
+
+	// Base64 encoded PEM CA bundle used to validate the TLS certificates of authURL and apiURL.
+	// +optional
+	CABundle []byte `json:"caBundle,omitempty"`
+
+	// see: https://external-secrets.io/latest/spec/#external-secrets.io/v1alpha1.CAProvider
+	// +optional
+	CAProvider *CAProvider `json:"caProvider,omitempty"`
 }
 
 // SelectelAuth contains the authentication settings for Selectel.
