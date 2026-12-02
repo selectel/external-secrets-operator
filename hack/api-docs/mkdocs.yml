@@ -164,6 +164,7 @@ nav:
       - Pulumi ESC: provider/pulumi.md
       - Scaleway: provider/scaleway.md
       - Secret Server: provider/secretserver.md
+      - Selectel Secrets Manager: provider/selectel.md
       - senhasegura DevOps Secrets Management (DSM): provider/senhasegura-dsm.md
       - Volcengine: provider/volcengine.md
       - Webhook: provider/webhook.md
