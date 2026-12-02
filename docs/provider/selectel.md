@@ -19,7 +19,9 @@ password produces a new token on the next sync.
 
 ## SecretStore
 
+```yaml
 {% include 'selectel-secret-store.yaml' %}
+```
 
 | Field                      | Description                                                                                                      |
 |----------------------------|------------------------------------------------------------------------------------------------------------------|
@@ -36,7 +38,9 @@ The store validation lists the secrets of the project, so the service user needs
 
 ## ExternalSecret
 
+```yaml
 {% include 'selectel-external-secret.yaml' %}
+```
 
 * `key` is the name of the secret in Selectel Secrets Manager.
 * `version` is optional. An empty value or `latest` reads the current version, a number reads that exact version.
