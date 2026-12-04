@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/selectel/secretsmanager-go"
 	"github.com/selectel/secretsmanager-go/service/secrets"
 	"github.com/stretchr/testify/assert"
@@ -74,11 +75,11 @@ func loadIntegrationEnv(t *testing.T) integrationEnv {
 		apiURL:    os.Getenv(envAPIURL),
 	}
 	var missing []string
-	for name, value := range map[string]string{
-		envUsername: env.username, envPassword: env.password, envAccountID: env.accountID, envProjectID: env.projectID,
+	for _, required := range []struct{ name, value string }{
+		{envUsername, env.username}, {envPassword, env.password}, {envAccountID, env.accountID}, {envProjectID, env.projectID},
 	} {
-		if value == "" {
-			missing = append(missing, name)
+		if required.value == "" {
+			missing = append(missing, required.name)
 		}
 	}
 	if len(missing) > 0 {
@@ -114,8 +115,8 @@ func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.next.RoundTrip(r) //nolint:wrapcheck // transparent wrapper.
 }
 
-// newIntegrationProvider returns the provider with a private token cache, so that Keystone
-// requests of other tests do not affect the counter.
+// newIntegrationProvider returns the provider that counts its Keystone token requests. The token
+// cache is the shared common.Tokens() one, so tests only assert that no new requests are made.
 func newIntegrationProvider(t *testing.T) (*Provider, *countingTransport) {
 	t.Helper()
 	base, err := common.NewHTTPClient(nil)
@@ -142,13 +143,10 @@ func (e integrationEnv) writer(ctx context.Context, t *testing.T) secrets.Servic
 	t.Helper()
 	httpClient, err := common.NewHTTPClient(nil)
 	require.NoError(t, err)
-	authURL := e.authURL
-	if authURL == "" {
-		authURL = "https://cloud.api.selcloud.ru/identity/v3"
-	}
-	token, err := common.Tokens().Token(ctx, common.Credentials{
-		AuthURL: authURL, AccountID: e.accountID, ProjectID: e.projectID, Username: e.username, Password: e.password,
-	}, httpClient)
+	creds, err := common.ResolveCredentials(ctx, e.spec(), esv1.SecretStoreKind, testNamespace,
+		clientfake.NewClientBuilder().WithObjects(e.credsSecret(e.password)).Build())
+	require.NoError(t, err)
+	token, err := common.Tokens().Token(ctx, creds, httpClient)
 	require.NoError(t, err, "cannot get a Keystone token with the configured credentials")
 	opts := []secretsmanager.ClientOption{
 		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{KeystoneToken: token}),
@@ -277,6 +275,7 @@ func TestIntegrationWrongPassword(t *testing.T) {
 
 	client, err := env.newClient(ctx, t, provider, env.password+"-wrong")
 	require.Error(t, err)
+	assert.True(t, gophercloud.ResponseCodeIs(err, http.StatusUnauthorized), "wrong password must be rejected with 401: %v", err)
 	assert.Nil(t, client)
 	assert.NotContains(t, err.Error(), env.password, "the error must not leak the password")
 }
