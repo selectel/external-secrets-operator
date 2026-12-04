@@ -19,7 +19,6 @@ package selectel
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/external-secrets/external-secrets-e2e/framework"
@@ -35,10 +34,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-// namePrefix is the prefix of the test namespaces (framework.New("eso-selectel")), which the
-// remote secret names start with. Secrets with this prefix are removed on startup.
-const namePrefix = "eso-selectel-"
 
 const (
 	// defaultAuthURL is the Keystone endpoint the provider falls back to for an empty authURL.
@@ -90,14 +85,16 @@ func authURL(cfg *config) string {
 	return defaultAuthURL
 }
 
-// cleanup prevents accumulation of secrets after aborted runs.
+// cleanup prevents accumulation of secrets after aborted runs: it removes test secrets
+// older than staleAge only, so secrets of parallel processes are not touched.
 func (p *secretStoreProvider) cleanup() {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 	list, err := p.api.List(ctx)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	now := time.Now()
 	for _, key := range list.Keys {
-		if strings.HasPrefix(key.Name, namePrefix) {
+		if isStale(key.Name, key.Metadata.CreatedAt, now) {
 			p.DeleteSecret(key.Name)
 		}
 	}
