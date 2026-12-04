@@ -18,6 +18,7 @@ package common
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,56 @@ func TestHTTPClientHasTimeout(t *testing.T) {
 	httpClient, err := NewHTTPClient(nil)
 	require.NoError(t, err)
 	assert.Equal(t, httpTimeout, httpClient.Timeout)
+}
+
+// The transport does not configure HTTP/2, so advertising h2 via ALPN makes an h2-capable
+// server answer in HTTP/2 to an HTTP/1.1 request ("malformed HTTP response").
+func TestHTTPClientDoesNotAdvertiseH2(t *testing.T) {
+	httpClient, err := NewHTTPClient(nil)
+	require.NoError(t, err)
+	transport, ok := httpClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	if transport.TLSClientConfig != nil {
+		assert.NotContains(t, transport.TLSClientConfig.NextProtos, "h2")
+	}
+}
+
+func TestHTTPClientTalksHTTP1ToH2Server(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+
+	t.Run("system roots path with test-only trust of the server", func(t *testing.T) {
+		httpClient, err := NewHTTPClient(nil)
+		require.NoError(t, err)
+		transport, ok := httpClient.Transport.(*http.Transport)
+		require.True(t, ok)
+		if transport.TLSClientConfig == nil {
+			t.Skip("no cloned TLS config, nothing to advertise h2")
+		}
+		pool := x509.NewCertPool()
+		pool.AddCert(server.Certificate())
+		transport.TLSClientConfig.RootCAs = pool
+
+		resp, err := httpClient.Get(server.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+		assert.Equal(t, 1, resp.ProtoMajor)
+	})
+
+	t.Run("ca bundle path", func(t *testing.T) {
+		httpClient, err := NewHTTPClient(caPEM)
+		require.NoError(t, err)
+		resp, err := httpClient.Get(server.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	})
 }
 
 func TestHTTPClientTrustsCustomCA(t *testing.T) {

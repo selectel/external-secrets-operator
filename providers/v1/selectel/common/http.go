@@ -62,6 +62,11 @@ func NewHTTPClient(caBundle []byte) (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build HTTP transport: %w", err)
 	}
+	// Go 1.27 keeps "h2" in the cloned config's NextProtos, while ForceAttemptHTTP2 is off and
+	// the transport speaks only HTTP/1.1: the server picks h2 via ALPN and the response is garbage.
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = nil
+	}
 	if len(caBundle) > 0 {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(caBundle) {
