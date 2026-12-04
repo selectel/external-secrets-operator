@@ -90,8 +90,13 @@ func authURL(cfg *config) string {
 func (p *secretStoreProvider) cleanup() {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	list, err := p.api.List(ctx)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	var list secrets.Secrets
+	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "list secrets", "-", func(ctx context.Context) error {
+		var err error
+		list, err = p.api.List(ctx)
+		return err
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot list secrets")
 	now := time.Now()
 	for _, key := range list.Keys {
 		if isStale(key.Name, key.Metadata.CreatedAt, now) {
@@ -103,26 +108,42 @@ func (p *secretStoreProvider) cleanup() {
 func (p *secretStoreProvider) CreateSecret(key string, val framework.SecretEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	attempts := 0
+	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "create secret", key, func(ctx context.Context) error {
+		attempts++
+		err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
+		// A 5xx may be returned after the secret was stored: the repeated create then conflicts.
+		if attempts > 1 && errors.Is(err, secretsmanagererrors.ErrConflictStatusText) {
+			return nil
+		}
+		return err
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create secret %q", key)
 }
 
 // CreateVersion adds a new current version to an existing secret.
 func (p *secretStoreProvider) CreateVersion(key, value string) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	_, err := p.api.CreateVersion(ctx, key, value, true)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "create version", key, func(ctx context.Context) error {
+		_, err := p.api.CreateVersion(ctx, key, value, true)
+		return err
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create version of secret %q", key)
 }
 
 func (p *secretStoreProvider) DeleteSecret(key string) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	err := p.api.Delete(ctx, key)
-	if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
-		return
-	}
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "delete secret", key, func(ctx context.Context) error {
+		err := p.api.Delete(ctx, key)
+		// NOT_FOUND also covers a repeat after a 5xx that had deleted the secret.
+		if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
+			return nil
+		}
+		return err
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot delete secret %q", key)
 }
 
 func createResources(ctx context.Context, f *framework.Framework, cfg *config) {
