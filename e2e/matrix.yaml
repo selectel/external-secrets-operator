@@ -155,6 +155,18 @@ areas:
       - "e2e/suites/provider/cases/scaleway/**"
     enabled: true
 
+  # Disabled until the Selectel credentials are wired into CI (PIAM-4110); runs locally via run.sh.
+  - name: selectel
+    suite: provider
+    labels: "selectel && !managed"
+    providers: [selectel]
+    secret_groups: [selectel]
+    needs_secrets: true
+    paths:
+      - "providers/v1/selectel/**"
+      - "e2e/suites/provider/cases/selectel/**"
+    enabled: false
+
   - name: delinea
     suite: provider
     labels: "delinea && !managed"
