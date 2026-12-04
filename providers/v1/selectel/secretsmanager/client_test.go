@@ -82,7 +82,7 @@ func newTestClient() (*Client, *fakeAPI) {
 		},
 		versions: map[string]map[uint64]string{
 			"plain": {1: b64("old-value"), 2: b64("plain-value")},
-			"json":  {1: b64(`{"user":"first"}`)},
+			"json":  {1: b64(`{"user":"first"}`), 2: b64(`{"nested":{"a":"x","b":2},"list":[1,2]}`)},
 		},
 	}
 	return &Client{api: api}, api
@@ -193,4 +193,59 @@ func TestGetSecretUnauthorizedInvalidatesToken(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, 1, invalidated)
+}
+
+func TestGetSecretMapWithPropertyAndVersion(t *testing.T) {
+	ctx := context.Background()
+	client, _ := newTestClient()
+
+	t.Run("property selects a nested object", func(t *testing.T) {
+		got, err := client.GetSecretMap(ctx, remoteRef("json", "", "nested"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]byte{"a": []byte("1")}, got)
+	})
+	t.Run("property of a version", func(t *testing.T) {
+		got, err := client.GetSecretMap(ctx, remoteRef("json", "2", "nested"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]byte{"a": []byte("x"), "b": []byte("2")}, got)
+	})
+	t.Run("version without property", func(t *testing.T) {
+		got, err := client.GetSecretMap(ctx, remoteRef("json", "1", ""))
+		require.NoError(t, err)
+		assert.Equal(t, map[string][]byte{"user": []byte("first")}, got)
+	})
+	t.Run("property is a scalar", func(t *testing.T) {
+		_, err := client.GetSecretMap(ctx, remoteRef("json", "", "user"))
+		require.ErrorContains(t, err, "not a JSON object")
+	})
+	t.Run("property is an array", func(t *testing.T) {
+		_, err := client.GetSecretMap(ctx, remoteRef("json", "2", "list"))
+		require.ErrorContains(t, err, "not a JSON object")
+	})
+	t.Run("missing property", func(t *testing.T) {
+		_, err := client.GetSecretMap(ctx, remoteRef("json", "", "nope"))
+		require.ErrorContains(t, err, "not found")
+	})
+	t.Run("missing version", func(t *testing.T) {
+		_, err := client.GetSecretMap(ctx, remoteRef("json", "9", ""))
+		require.ErrorIs(t, err, esv1.NoSecretErr)
+	})
+}
+
+func TestGetSecretBackendErrorsAreNotNoSecret(t *testing.T) {
+	for name, cause := range map[string]error{
+		"forbidden": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrForbiddenStatusText},
+		"internal":  secretsmanagererrors.Error{Err: secretsmanagererrors.ErrInternalErrorStatusText},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalidated := 0
+			client := &Client{api: &fakeAPI{getErr: cause}, onUnauthorized: func() { invalidated++ }}
+
+			_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+
+			require.ErrorIs(t, err, cause)
+			assert.NotErrorIs(t, err, esv1.NoSecretErr)
+			assert.Zero(t, invalidated)
+		})
+	}
 }

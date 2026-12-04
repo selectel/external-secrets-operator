@@ -29,6 +29,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
+	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
 )
 
 // fakeKeystone answers POST /v3/auth/tokens like Keystone and records the request body.
@@ -259,4 +264,122 @@ func TestConcurrentCallsShareOneFailedKeystoneRequest(t *testing.T) {
 		require.ErrorContains(t, <-errs, "authentication failed")
 	}
 	assert.EqualValues(t, 1, ks.calls.Load())
+}
+
+func TestConcurrentCallsShareOneSuccessfulKeystoneRequest(t *testing.T) {
+	ks := newFakeKeystone(t, func() time.Time { return time.Now().Add(time.Hour) })
+	release := make(chan struct{})
+	ks.gate = release
+	cache := newKeystoneTokenCache()
+	creds := ks.creds("secret")
+
+	const callers = 8
+	tokens := make(chan string, callers)
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			token, err := cache.Token(context.Background(), creds, nil)
+			tokens <- token
+			errs <- err
+		}()
+	}
+	require.Eventually(t, func() bool { return ks.calls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	for range callers {
+		require.NoError(t, <-errs)
+		assert.Equal(t, "token-1", <-tokens)
+	}
+	assert.EqualValues(t, 1, ks.calls.Load())
+}
+
+func credentialsSecret(namespace string, data map[string]string) *corev1.Secret {
+	secret := &corev1.Secret{Data: map[string][]byte{}}
+	secret.Name = "creds"
+	secret.Namespace = namespace
+	for k, v := range data {
+		secret.Data[k] = []byte(v)
+	}
+	return secret
+}
+
+func testSpec() *esv1.SelectelProvider {
+	return &esv1.SelectelProvider{
+		ProjectID: "project-1",
+		AccountID: "123456",
+		Auth: esv1.SelectelAuth{SecretRef: esv1.SelectelAuthSecretRef{
+			Username: esmeta.SecretKeySelector{Name: "creds", Key: "username"},
+			Password: esmeta.SecretKeySelector{Name: "creds", Key: "password"},
+		}},
+	}
+}
+
+func TestResolveCredentials(t *testing.T) {
+	ctx := context.Background()
+	full := map[string]string{"username": "svc", "password": "pa55"}
+
+	t.Run("default auth url", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().WithObjects(credentialsSecret("ns", full)).Build()
+
+		creds, err := ResolveCredentials(ctx, testSpec(), esv1.SecretStoreKind, "ns", kube)
+
+		require.NoError(t, err)
+		assert.Equal(t, Credentials{
+			AuthURL: defaultAuthURL, AccountID: "123456", ProjectID: "project-1", Username: "svc", Password: "pa55",
+		}, creds)
+	})
+	t.Run("custom auth url", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().WithObjects(credentialsSecret("ns", full)).Build()
+		spec := testSpec()
+		spec.AuthURL = "https://keystone.example.com/v3"
+
+		creds, err := ResolveCredentials(ctx, spec, esv1.SecretStoreKind, "ns", kube)
+
+		require.NoError(t, err)
+		assert.Equal(t, "https://keystone.example.com/v3", creds.AuthURL)
+	})
+	t.Run("cluster store reads the namespace of the reference", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().WithObjects(credentialsSecret("creds-ns", full)).Build()
+		spec := testSpec()
+		credsNamespace := "creds-ns"
+		spec.Auth.SecretRef.Username.Namespace = &credsNamespace
+		spec.Auth.SecretRef.Password.Namespace = &credsNamespace
+
+		creds, err := ResolveCredentials(ctx, spec, esv1.ClusterSecretStoreKind, "app-ns", kube)
+
+		require.NoError(t, err)
+		assert.Equal(t, "svc", creds.Username)
+	})
+	t.Run("missing secret", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().Build()
+		_, err := ResolveCredentials(ctx, testSpec(), esv1.SecretStoreKind, "ns", kube)
+		require.ErrorContains(t, err, "failed to read username")
+	})
+	t.Run("missing password key", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().WithObjects(credentialsSecret("ns", map[string]string{"username": "svc"})).Build()
+		_, err := ResolveCredentials(ctx, testSpec(), esv1.SecretStoreKind, "ns", kube)
+		require.ErrorContains(t, err, "failed to read password")
+	})
+	t.Run("empty values", func(t *testing.T) {
+		kube := clientfake.NewClientBuilder().
+			WithObjects(credentialsSecret("ns", map[string]string{"username": "svc", "password": ""})).Build()
+		_, err := ResolveCredentials(ctx, testSpec(), esv1.SecretStoreKind, "ns", kube)
+		require.ErrorContains(t, err, "must not be empty")
+	})
+}
+
+func TestValidateSpecHonorsStoreKind(t *testing.T) {
+	store := &esv1.SecretStore{}
+	store.Kind = esv1.SecretStoreKind
+	store.Namespace = "ns"
+	require.NoError(t, ValidateSpec(store, testSpec()))
+
+	spec := testSpec()
+	spec.ProjectID = ""
+	require.ErrorContains(t, ValidateSpec(store, spec), "projectID is required")
+
+	cluster := &esv1.ClusterSecretStore{}
+	cluster.Kind = esv1.ClusterSecretStoreKind
+	require.ErrorContains(t, ValidateSpec(cluster, testSpec()), "namespace")
 }

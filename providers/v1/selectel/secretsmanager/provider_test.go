@@ -320,3 +320,34 @@ func TestNewClientPassesCABundleToHTTPClient(t *testing.T) {
 		assert.Empty(t, gotCA)
 	})
 }
+
+func TestNewClientClusterSecretStoreReadsCredentialsFromRefNamespace(t *testing.T) {
+	credsNamespace := "creds-ns"
+	tokens := &recordingTokens{token: "tok"}
+	provider := &Provider{
+		tokens:    tokens,
+		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
+		newHTTPFn: func([]byte) (*http.Client, error) { return &http.Client{}, nil },
+	}
+	secret := credsSecret()
+	secret.Namespace = credsNamespace
+	secret.Data["username"] = []byte("cluster-svc")
+	kube := clientfake.NewClientBuilder().WithObjects(secret).Build()
+
+	t.Run("namespace of the reference", func(t *testing.T) {
+		spec := validSpec()
+		spec.Auth.SecretRef.Username.Namespace = &credsNamespace
+		spec.Auth.SecretRef.Password.Namespace = &credsNamespace
+
+		_, err := provider.NewClient(context.Background(), clusterStore(spec), kube, "app-ns")
+
+		require.NoError(t, err)
+		assert.Equal(t, "cluster-svc", tokens.got.Username)
+		assert.Equal(t, "pa55", tokens.got.Password)
+	})
+	t.Run("reference without namespace", func(t *testing.T) {
+		_, err := provider.NewClient(context.Background(), clusterStore(validSpec()), kube, "app-ns")
+
+		require.ErrorContains(t, err, "namespace")
+	})
+}
