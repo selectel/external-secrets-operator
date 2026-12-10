@@ -1,0 +1,168 @@
+name: Selectel provider
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "providers/v1/selectel/**"
+      - "apis/**"
+      - "runtime/**"
+      - "pkg/register/selectel.go"
+      - "e2e/suites/provider/cases/selectel/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/selectel.yml"
+  pull_request:
+    paths:
+      - "providers/v1/selectel/**"
+      - "apis/**"
+      - "runtime/**"
+      - "pkg/register/selectel.go"
+      - "e2e/suites/provider/cases/selectel/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/selectel.yml"
+  workflow_dispatch: {}
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - name: Lint provider module
+        # Runs golangci-lint of the version pinned in the Makefile together with
+        # provider-replaces.check, go-directive.check and bare-http-transport.check.
+        run: make lint LINT_TARGET=providers/v1/selectel
+      - name: Lint e2e selectel case
+        run: |
+          make golangci-lint
+          cd e2e
+          ../bin/golangci-lint run ./suites/provider/cases/selectel/...
+
+  generate-diff:
+    name: Generated files are up to date
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - name: Download Go modules
+        run: go mod download
+      # The Helm 4 plugin installer requires verification that these Git-sourced plugins do not support.
+      - name: Set up Helm 3
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.1
+      - name: Generate code, CRDs, manifests and helm snapshots
+        run: make generate manifests helm.schema.update helm.docs helm.test.update test.crds.update
+      - name: Check that generated files are committed
+        run: |
+          status="$(git status --porcelain)"
+          if [ -n "$status" ]; then
+            printf '%s\n' "$status"
+            git diff --exit-code
+            exit 1
+          fi
+
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - name: Provider tests
+        working-directory: providers/v1/selectel
+        run: go test -race ./...
+      - name: API types tests
+        working-directory: apis
+        run: go test -race ./externalsecrets/v1/...
+      - name: Binary with the Selectel provider builds
+        run: go build -tags selectel -o /dev/null .
+      - name: e2e selectel case compiles
+        working-directory: e2e
+        run: go vet ./suites/provider/cases/selectel/...
+
+  integration:
+    name: Integration (live Selectel API)
+    # Never runs on pull requests, so repository secrets are not exposed to PR code.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check credentials
+        id: creds
+        env:
+          SELECTEL_USERNAME: ${{ secrets.SELECTEL_USERNAME }}
+          SELECTEL_PASSWORD: ${{ secrets.SELECTEL_PASSWORD }}
+          SELECTEL_ACCOUNT_ID: ${{ secrets.SELECTEL_ACCOUNT_ID }}
+          SELECTEL_PROJECT_ID: ${{ secrets.SELECTEL_PROJECT_ID }}
+        run: |
+          if [ -n "$SELECTEL_USERNAME" ] && [ -n "$SELECTEL_PASSWORD" ] && [ -n "$SELECTEL_ACCOUNT_ID" ] && [ -n "$SELECTEL_PROJECT_ID" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Selectel credentials are not configured (SELECTEL_USERNAME, SELECTEL_PASSWORD, SELECTEL_ACCOUNT_ID, SELECTEL_PROJECT_ID repository secrets); integration tests are skipped."
+          fi
+      - name: Checkout
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - name: Run integration tests
+        if: steps.creds.outputs.available == 'true'
+        working-directory: providers/v1/selectel
+        env:
+          SELECTEL_USERNAME: ${{ secrets.SELECTEL_USERNAME }}
+          SELECTEL_PASSWORD: ${{ secrets.SELECTEL_PASSWORD }}
+          SELECTEL_ACCOUNT_ID: ${{ secrets.SELECTEL_ACCOUNT_ID }}
+          SELECTEL_PROJECT_ID: ${{ secrets.SELECTEL_PROJECT_ID }}
+        run: go test -tags integration -run Integration ./secretsmanager/...

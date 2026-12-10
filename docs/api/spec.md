@@ -2305,6 +2305,7 @@ string
 <a href="#external-secrets.io/v1.OvhClientMTLS">OvhClientMTLS</a>, 
 <a href="#external-secrets.io/v1.PassboltProvider">PassboltProvider</a>, 
 <a href="#external-secrets.io/v1.SecretServerProvider">SecretServerProvider</a>, 
+<a href="#external-secrets.io/v1.SelectelProvider">SelectelProvider</a>, 
 <a href="#external-secrets.io/v1.VaultProvider">VaultProvider</a>)
 </p>
 <p>
@@ -12294,6 +12295,20 @@ OpenBaoProvider
 <p>OpenBao configures this store to sync secrets using the OpenBao provider.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>selectel</code></br>
+<em>
+<a href="#external-secrets.io/v1.SelectelProvider">
+SelectelProvider
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Selectel configures this store to sync secrets using the Selectel Secrets Manager provider</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="external-secrets.io/v1.SecretStoreRef">SecretStoreRef
@@ -12690,6 +12705,189 @@ permanently deleting the secret. You can&rsquo;t use both this parameter and
 ForceDeleteWithoutRecovery in the same call. If you don&rsquo;t use either,
 then by default Secrets Manager uses a 30-day recovery window.
 see: <a href="https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_DeleteSecret.html#SecretsManager-DeleteSecret-request-RecoveryWindowInDays">https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_DeleteSecret.html#SecretsManager-DeleteSecret-request-RecoveryWindowInDays</a></p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="external-secrets.io/v1.SelectelAuth">SelectelAuth
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#external-secrets.io/v1.SelectelProvider">SelectelProvider</a>)
+</p>
+<p>
+<p>SelectelAuth contains the authentication settings for Selectel.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>secretRef</code></br>
+<em>
+<a href="#external-secrets.io/v1.SelectelAuthSecretRef">
+SelectelAuthSecretRef
+</a>
+</em>
+</td>
+<td>
+<p>SecretRef holds references to the Secrets with the service user credentials.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="external-secrets.io/v1.SelectelAuthSecretRef">SelectelAuthSecretRef
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#external-secrets.io/v1.SelectelAuth">SelectelAuth</a>)
+</p>
+<p>
+<p>SelectelAuthSecretRef holds secret references for Selectel service user credentials.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>username</code></br>
+<em>
+<a href="https://pkg.go.dev/github.com/external-secrets/external-secrets/apis/meta/v1#SecretKeySelector">
+External Secrets meta/v1.SecretKeySelector
+</a>
+</em>
+</td>
+<td>
+<p>Username is a reference to the Secret key with the service user name.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>password</code></br>
+<em>
+<a href="https://pkg.go.dev/github.com/external-secrets/external-secrets/apis/meta/v1#SecretKeySelector">
+External Secrets meta/v1.SecretKeySelector
+</a>
+</em>
+</td>
+<td>
+<p>Password is a reference to the Secret key with the service user password.</p>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="external-secrets.io/v1.SelectelProvider">SelectelProvider
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#external-secrets.io/v1.SecretStoreProvider">SecretStoreProvider</a>)
+</p>
+<p>
+<p>SelectelProvider configures a store to sync secrets using the Selectel Secrets Manager provider.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>authURL</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>AuthURL is the Keystone endpoint used to obtain a token.
+Defaults to <a href="https://cloud.api.selcloud.ru/identity/v3">https://cloud.api.selcloud.ru/identity/v3</a>.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>apiURL</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>APIURL is the Selectel Secrets Manager endpoint.
+Defaults to the SDK default endpoint.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>projectID</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>ProjectID is the project the token is scoped to.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>accountID</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>AccountID is the Selectel account ID, used as the domain name of the service user.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>auth</code></br>
+<em>
+<a href="#external-secrets.io/v1.SelectelAuth">
+SelectelAuth
+</a>
+</em>
+</td>
+<td>
+<p>Auth contains the references to the service user credentials.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>caBundle</code></br>
+<em>
+[]byte
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Base64 encoded PEM CA bundle used to validate the TLS certificates of authURL and apiURL.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>caProvider</code></br>
+<em>
+<a href="#external-secrets.io/v1.CAProvider">
+CAProvider
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>see: <a href="https://external-secrets.io/latest/spec/#external-secrets.io/v1alpha1.CAProvider">https://external-secrets.io/latest/spec/#external-secrets.io/v1alpha1.CAProvider</a></p>
 </td>
 </tr>
 </tbody>

@@ -58,6 +58,7 @@ require (
 	github.com/external-secrets/external-secrets/apis v0.0.0
 	github.com/external-secrets/external-secrets/providers/v1/azure v0.0.0-20261109082346-f2947730475c
 	github.com/external-secrets/external-secrets/providers/v1/gcp v0.0.0-20261109082346-f2947730475c
+	github.com/external-secrets/external-secrets/providers/v1/selectel v0.0.0
 	github.com/external-secrets/external-secrets/runtime v0.0.0
 	github.com/fluxcd/helm-controller/api v1.7.1
 	github.com/fluxcd/pkg/apis/meta v1.38.0
@@ -70,6 +71,7 @@ require (
 	github.com/onsi/gomega v1.44.0
 	github.com/oracle/oci-go-sdk/v65 v65.129.0
 	github.com/scaleway/scaleway-sdk-go v1.39.0
+	github.com/selectel/secretsmanager-go v0.3.0
 	gitlab.com/gitlab-org/api/client-go v1.46.0
 	golang.org/x/oauth2 v0.37.0
 	google.golang.org/api v0.311.0
@@ -177,6 +179,7 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.25 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
+	github.com/gophercloud/gophercloud/v2 v2.15.0 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
@@ -279,5 +282,7 @@ replace github.com/external-secrets/external-secrets/runtime => ../runtime
 replace github.com/external-secrets/external-secrets/providers/v1/azure => ../providers/v1/azure
 
 replace github.com/external-secrets/external-secrets/providers/v1/gcp => ../providers/v1/gcp
+
+replace github.com/external-secrets/external-secrets/providers/v1/selectel => ../providers/v1/selectel
 
 replace k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad
