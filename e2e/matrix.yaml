@@ -156,12 +156,14 @@ areas:
     enabled: true
 
   # Disabled until the Selectel credentials are wired into CI (PIAM-4110); runs locally via run.sh.
+  # Secrets wiring in e2e-reusable.yml is intentionally not carried into the fork,
+  # so no secret group is declared here.
   - name: selectel
     suite: provider
     labels: "selectel && !managed"
     providers: [selectel]
-    secret_groups: [selectel]
-    needs_secrets: true
+    secret_groups: []
+    needs_secrets: false
     paths:
       - "providers/v1/selectel/**"
       - "e2e/suites/provider/cases/selectel/**"
