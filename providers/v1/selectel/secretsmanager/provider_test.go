@@ -72,7 +72,11 @@ func clusterStore(spec *esv1.SelectelProvider) *esv1.ClusterSecretStore {
 }
 
 func TestProviderMetadata(t *testing.T) {
-	assert.Equal(t, esv1.SecretStoreReadOnly, (&Provider{}).Capabilities())
+	assert.Equal(t, esv1.SecretStoreFineCapabilities{
+		esv1.CapabilityGetSecret,
+		esv1.CapabilityGetSecretMap,
+		esv1.CapabilityValidate,
+	}, (&Provider{}).Capabilities(nil))
 	assert.NotNil(t, ProviderSpec().Selectel)
 	assert.Equal(t, esv1.MaintenanceStatusMaintained, MaintenanceStatus())
 	assert.NotNil(t, NewProvider())
