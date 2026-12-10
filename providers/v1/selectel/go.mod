@@ -6,7 +6,7 @@ require (
 	github.com/external-secrets/external-secrets/apis v0.0.0
 	github.com/external-secrets/external-secrets/runtime v0.0.0-20261109082346-f2947730475c
 	github.com/gophercloud/gophercloud/v2 v2.15.0
-	github.com/selectel/secretsmanager-go v0.0.0
+	github.com/selectel/secretsmanager-go v0.3.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.20.2
 	golang.org/x/sync v0.24.0
@@ -99,6 +99,5 @@ require (
 replace (
 	github.com/external-secrets/external-secrets/apis => ../../../apis
 	github.com/external-secrets/external-secrets/runtime => ../../../runtime
-	github.com/selectel/secretsmanager-go => ../../../../sdk-secrets-manager
 	k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad
 )

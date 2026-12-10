@@ -71,7 +71,7 @@ require (
 	github.com/onsi/gomega v1.44.0
 	github.com/oracle/oci-go-sdk/v65 v65.129.0
 	github.com/scaleway/scaleway-sdk-go v1.39.0
-	github.com/selectel/secretsmanager-go v0.0.0
+	github.com/selectel/secretsmanager-go v0.3.0
 	gitlab.com/gitlab-org/api/client-go v1.46.0
 	golang.org/x/oauth2 v0.37.0
 	google.golang.org/api v0.311.0
@@ -284,7 +284,5 @@ replace github.com/external-secrets/external-secrets/providers/v1/azure => ../pr
 replace github.com/external-secrets/external-secrets/providers/v1/gcp => ../providers/v1/gcp
 
 replace github.com/external-secrets/external-secrets/providers/v1/selectel => ../providers/v1/selectel
-
-replace github.com/selectel/secretsmanager-go => ../../sdk-secrets-manager
 
 replace k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad
