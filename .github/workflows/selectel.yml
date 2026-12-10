@@ -7,17 +7,21 @@ on:
     paths:
       - "providers/v1/selectel/**"
       - "apis/**"
+      - "runtime/**"
       - "pkg/register/selectel.go"
       - "e2e/suites/provider/cases/selectel/**"
       - "go.mod"
+      - "go.sum"
       - ".github/workflows/selectel.yml"
   pull_request:
     paths:
       - "providers/v1/selectel/**"
       - "apis/**"
+      - "runtime/**"
       - "pkg/register/selectel.go"
       - "e2e/suites/provider/cases/selectel/**"
       - "go.mod"
+      - "go.sum"
       - ".github/workflows/selectel.yml"
   workflow_dispatch: {}
   schedule:
@@ -112,8 +116,8 @@ jobs:
       - name: API types tests
         working-directory: apis
         run: go test -race ./externalsecrets/v1/...
-      - name: Provider registration builds
-        run: go vet -tags selectel ./pkg/register
+      - name: Binary with the Selectel provider builds
+        run: go build -tags selectel -o /dev/null .
       - name: e2e selectel case compiles
         working-directory: e2e
         run: go vet ./suites/provider/cases/selectel/...
@@ -125,17 +129,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      SELECTEL_USERNAME: ${{ secrets.SELECTEL_USERNAME }}
-      SELECTEL_PASSWORD: ${{ secrets.SELECTEL_PASSWORD }}
-      SELECTEL_ACCOUNT_ID: ${{ secrets.SELECTEL_ACCOUNT_ID }}
-      SELECTEL_PROJECT_ID: ${{ secrets.SELECTEL_PROJECT_ID }}
     steps:
       - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
       - name: Check credentials
         id: creds
+        env:
+          SELECTEL_USERNAME: ${{ secrets.SELECTEL_USERNAME }}
+          SELECTEL_PASSWORD: ${{ secrets.SELECTEL_PASSWORD }}
+          SELECTEL_ACCOUNT_ID: ${{ secrets.SELECTEL_ACCOUNT_ID }}
+          SELECTEL_PROJECT_ID: ${{ secrets.SELECTEL_PROJECT_ID }}
         run: |
           if [ -n "$SELECTEL_USERNAME" ] && [ -n "$SELECTEL_PASSWORD" ] && [ -n "$SELECTEL_ACCOUNT_ID" ] && [ -n "$SELECTEL_PROJECT_ID" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
@@ -156,4 +160,9 @@ jobs:
       - name: Run integration tests
         if: steps.creds.outputs.available == 'true'
         working-directory: providers/v1/selectel
+        env:
+          SELECTEL_USERNAME: ${{ secrets.SELECTEL_USERNAME }}
+          SELECTEL_PASSWORD: ${{ secrets.SELECTEL_PASSWORD }}
+          SELECTEL_ACCOUNT_ID: ${{ secrets.SELECTEL_ACCOUNT_ID }}
+          SELECTEL_PROJECT_ID: ${{ secrets.SELECTEL_PROJECT_ID }}
         run: go test -tags integration -run Integration ./secretsmanager/...
