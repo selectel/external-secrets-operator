@@ -60,6 +60,7 @@ providers/v1/previder/                 @external-secrets/provider-previder-revie
 providers/v1/pulumi/                   @external-secrets/provider-pulumi-reviewers
 providers/v1/scaleway/                 @external-secrets/provider-scaleway-reviewers
 providers/v1/secretserver/             @external-secrets/provider-secretserver-reviewers
+providers/v1/selectel/                 @Ant13Z
 providers/v1/senhasegura/              @external-secrets/provider-senhasegura-reviewers
 providers/v1/vault/                    @external-secrets/provider-vault-reviewers
 providers/v1/webhook/                  @external-secrets/provider-webhook-reviewers
