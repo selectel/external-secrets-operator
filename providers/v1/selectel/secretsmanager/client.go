@@ -64,10 +64,14 @@ type Client struct {
 	onUnauthorized func()
 }
 
-// checkAuth drops the cached token if the API answered 401: the token may have been revoked
-// before its expiry, and reusing it would fail every sync until it expires.
+// checkAuth drops the cached token if the API rejected it, either with HTTP 401 or with status_text
+// UNAUTHORIZED under another code: the token may have been revoked before its expiry, and reusing it
+// would fail every sync until it expires.
 func (c *Client) checkAuth(err error) {
-	if c.onUnauthorized != nil && errors.Is(err, secretsmanagererrors.ErrAuthTokenUnathorized) {
+	if c.onUnauthorized == nil {
+		return
+	}
+	if errors.Is(err, secretsmanagererrors.ErrAuthTokenUnathorized) || errors.Is(err, secretsmanagererrors.ErrUnauthorizedStatusText) {
 		c.onUnauthorized()
 	}
 }

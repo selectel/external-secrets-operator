@@ -195,6 +195,19 @@ func TestGetSecretUnauthorizedInvalidatesToken(t *testing.T) {
 	assert.Equal(t, 1, invalidated)
 }
 
+func TestGetSecretUnauthorizedStatusTextInvalidatesToken(t *testing.T) {
+	invalidated := 0
+	client := &Client{
+		api:            &fakeAPI{getErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrUnauthorizedStatusText}},
+		onUnauthorized: func() { invalidated++ },
+	}
+
+	_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+
+	require.Error(t, err)
+	assert.Equal(t, 1, invalidated)
+}
+
 func TestGetSecretMapWithPropertyAndVersion(t *testing.T) {
 	ctx := context.Background()
 	client, _ := newTestClient()
