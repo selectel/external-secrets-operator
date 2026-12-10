@@ -21,18 +21,18 @@ import (
 	"errors"
 	"time"
 
-	"github.com/external-secrets/external-secrets-e2e/framework"
-	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
-	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/selectel/secretsmanager-go"
 	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
 	"github.com/selectel/secretsmanager-go/service/secrets"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/external-secrets/external-secrets-e2e/framework"
+	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
+	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
+	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
 )
 
 const (
@@ -148,7 +148,7 @@ func (p *secretStoreProvider) DeleteSecret(key string) {
 
 func createResources(ctx context.Context, f *framework.Framework, cfg *config) {
 	credsSecret := corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: credsSecretName, Namespace: f.Namespace.Name},
+		Name: credsSecretName, Namespace: f.Namespace.Name,
 		StringData: map[string]string{
 			"username": cfg.username,
 			"password": cfg.password,
@@ -164,8 +164,8 @@ func createResources(ctx context.Context, f *framework.Framework, cfg *config) {
 		Auth:      credsAuth(),
 	}
 	secretStore := esv1.SecretStore{
-		ObjectMeta: metav1.ObjectMeta{Name: f.Namespace.Name, Namespace: f.Namespace.Name},
-		Spec:       esv1.SecretStoreSpec{Provider: &esv1.SecretStoreProvider{Selectel: spec}},
+		Name: f.Namespace.Name, Namespace: f.Namespace.Name,
+		Spec: esv1.SecretStoreSpec{Provider: &esv1.SecretStoreProvider{Selectel: spec}},
 	}
 	gomega.Expect(f.CRClient.Create(ctx, &secretStore)).To(gomega.Succeed())
 
@@ -175,8 +175,8 @@ func createResources(ctx context.Context, f *framework.Framework, cfg *config) {
 	clusterSpec.Auth.SecretRef.Username.Namespace = &namespace
 	clusterSpec.Auth.SecretRef.Password.Namespace = &namespace
 	clusterSecretStore := esv1.ClusterSecretStore{
-		ObjectMeta: metav1.ObjectMeta{Name: clusterStoreName(f)},
-		Spec:       esv1.SecretStoreSpec{Provider: &esv1.SecretStoreProvider{Selectel: clusterSpec}},
+		Name: clusterStoreName(f),
+		Spec: esv1.SecretStoreSpec{Provider: &esv1.SecretStoreProvider{Selectel: clusterSpec}},
 	}
 	gomega.Expect(f.CRClient.Create(ctx, &clusterSecretStore)).To(gomega.Succeed())
 	// The cluster-scoped store outlives the test namespace, so it is removed explicitly.

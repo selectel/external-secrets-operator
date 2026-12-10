@@ -20,52 +20,53 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	v1 "k8s.io/api/core/v1"
+
 	"github.com/external-secrets/external-secrets-e2e/framework"
 	"github.com/external-secrets/external-secrets-e2e/suites/provider/cases/common"
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	v1 "k8s.io/api/core/v1"
 )
 
 var cleanupOnce sync.Once
 
 // The provider is read-only and does not implement GetAllSecrets, so the find cases are not run.
-var _ = Describe("[selectel]", Label("selectel"), func() {
+var _ = ginkgo.Describe("[selectel]", ginkgo.Label("selectel"), func() {
 	f := framework.New("eso-selectel")
 
 	// Initialization is deferred so that assertions work.
 	provider := &secretStoreProvider{}
 
-	BeforeEach(func() {
+	ginkgo.BeforeEach(func() {
 		cfg, err := loadConfigFromEnv()
-		Expect(err).ToNot(HaveOccurred())
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		provider.init(cfg)
 		cleanupOnce.Do(provider.cleanup)
-		createResources(GinkgoT().Context(), f, cfg)
+		createResources(ginkgo.GinkgoT().Context(), f, cfg)
 	})
 
-	DescribeTable("sync secrets", framework.TableFuncWithExternalSecret(f, provider),
-		Entry(common.SimpleDataSync(f)),
-		Entry(common.SyncWithoutTargetName(f)),
-		Entry(common.JSONDataWithProperty(f)),
-		Entry(common.JSONDataWithoutTargetName(f)),
-		Entry(common.JSONDataWithTemplate(f)),
-		Entry(common.JSONDataWithTemplateFromLiteral(f)),
-		Entry(common.TemplateFromConfigmaps(f)),
-		Entry(common.JSONDataFromSync(f)),
-		Entry(common.JSONDataFromExtractProperty(f)),
-		Entry(common.JSONDataFromRewrite(f)),
-		Entry(common.NestedJSONWithGJSON(f)),
-		Entry(common.DockerJSONConfig(f)),
-		Entry(common.DataPropertyDockerconfigJSON(f)),
-		Entry(common.SSHKeySync(f)),
-		Entry(common.SSHKeySyncDataProperty(f)),
-		Entry(common.DeletionPolicyDelete(f)),
-		Entry(common.DecodingPolicySync(f)),
-		Entry(common.StatusNotUpdatedAfterSuccessfulSync(f)),
-		Entry(syncWithClusterSecretStore(f)),
-		Entry(syncSecretVersions(f)),
+	ginkgo.DescribeTable("sync secrets", framework.TableFuncWithExternalSecret(f, provider),
+		ginkgo.Entry(common.SimpleDataSync(f)),
+		ginkgo.Entry(common.SyncWithoutTargetName(f)),
+		ginkgo.Entry(common.JSONDataWithProperty(f)),
+		ginkgo.Entry(common.JSONDataWithoutTargetName(f)),
+		ginkgo.Entry(common.JSONDataWithTemplate(f)),
+		ginkgo.Entry(common.JSONDataWithTemplateFromLiteral(f)),
+		ginkgo.Entry(common.TemplateFromConfigmaps(f)),
+		ginkgo.Entry(common.JSONDataFromSync(f)),
+		ginkgo.Entry(common.JSONDataFromExtractProperty(f)),
+		ginkgo.Entry(common.JSONDataFromRewrite(f)),
+		ginkgo.Entry(common.NestedJSONWithGJSON(f)),
+		ginkgo.Entry(common.DockerJSONConfig(f)),
+		ginkgo.Entry(common.DataPropertyDockerconfigJSON(f)),
+		ginkgo.Entry(common.SSHKeySync(f)),
+		ginkgo.Entry(common.SSHKeySyncDataProperty(f)),
+		ginkgo.Entry(common.DeletionPolicyDelete(f)),
+		ginkgo.Entry(common.DecodingPolicySync(f)),
+		ginkgo.Entry(common.StatusNotUpdatedAfterSuccessfulSync(f)),
+		ginkgo.Entry(syncWithClusterSecretStore(f)),
+		ginkgo.Entry(syncSecretVersions(f)),
 	)
 })
 
@@ -136,7 +137,7 @@ func syncSecretVersions(f *framework.Framework) (string, func(*framework.TestCas
 					latestKey: []byte(secondValue),
 				},
 			})
-			Expect(err).ToNot(HaveOccurred())
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		}
 	}
 }

@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package selectel contains the e2e cases of the Selectel Secrets Manager provider.
 package selectel
 
 import (

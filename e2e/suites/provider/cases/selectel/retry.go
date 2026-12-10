@@ -55,20 +55,20 @@ func retryAPI(ctx context.Context, log io.Writer, p retryPolicy, op, key string,
 		err = fn(ctx)
 		if err == nil {
 			if attempt > 1 {
-				logRetry(log, op, key, "recovered after %d attempts", attempt)
+				logRetryf(log, op, key, "recovered after %d attempts", attempt)
 			}
 			return nil
 		}
 		if !isRetryable(err) {
 			return err
 		}
-		logRetry(log, op, key, "attempt %d/%d failed: %v", attempt, p.maxAttempts, err)
+		logRetryf(log, op, key, "attempt %d/%d failed: %v", attempt, p.maxAttempts, err)
 		if attempt == p.maxAttempts {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (retry aborted: %v)", err, ctx.Err())
+			return fmt.Errorf("%w (retry aborted: %w)", err, ctx.Err())
 		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, p.maxBackoff)
@@ -76,6 +76,6 @@ func retryAPI(ctx context.Context, log io.Writer, p retryPolicy, op, key string,
 	return fmt.Errorf("%s %q failed after %d attempts: %w", op, key, p.maxAttempts, err)
 }
 
-func logRetry(log io.Writer, op, key, format string, args ...any) {
-	fmt.Fprintf(log, "%s selectel e2e: %s %q: %s\n", time.Now().UTC().Format(time.RFC3339Nano), op, key, fmt.Sprintf(format, args...))
+func logRetryf(log io.Writer, op, key, format string, args ...any) {
+	_, _ = fmt.Fprintf(log, "%s selectel e2e: %s %q: %s\n", time.Now().UTC().Format(time.RFC3339Nano), op, key, fmt.Sprintf(format, args...))
 }
