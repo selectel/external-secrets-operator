@@ -20,297 +20,258 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
 )
 
-// fakeSM answers like the Secrets Manager API under a path prefix and records the requests.
-type fakeSM struct {
+// fakeCloud serves Keystone under /v3 and the Secrets Manager API under /secrets-manager, the
+// address of which is given only by the service catalog of the token response.
+type fakeCloud struct {
 	server *httptest.Server
-	prefix string
 
 	mu       sync.Mutex
-	paths    []string
-	tokens   []string
-	secrets  map[string]string         // key -> plain value of the current version
-	versions map[string]map[int]string // key -> version -> plain value
-	status   int                       // non-zero: every request fails with it
-	body     string                    // error body used with status
+	issued   int      // token requests
+	paths    []string // API requests
+	tokens   []string // tokens of the API requests
+	secrets  map[string]string
+	versions map[string]map[int]string
+	failures []int // statuses of the next API requests
 }
 
-func newFakeSM(t *testing.T, prefix string) *fakeSM {
+const (
+	smPrefix = "/secrets-manager"
+	password = "pa55"
+)
+
+// newFakeCloud returns a cloud that is not started yet.
+func newFakeCloud(t *testing.T) *fakeCloud {
 	t.Helper()
-	sm := &fakeSM{prefix: prefix, secrets: map[string]string{}, versions: map[string]map[int]string{}}
-	sm.server = httptest.NewServer(http.HandlerFunc(sm.handle))
-	t.Cleanup(sm.server.Close)
-	return sm
+	c := &fakeCloud{secrets: map[string]string{}, versions: map[string]map[int]string{}}
+	c.server = httptest.NewUnstartedServer(http.HandlerFunc(c.handle))
+	t.Cleanup(c.server.Close)
+	return c
 }
 
-func (s *fakeSM) url() string { return s.server.URL + s.prefix }
-
-func (s *fakeSM) requests() ([]string, []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.paths...), append([]string(nil), s.tokens...)
+func startFakeCloud(t *testing.T) *fakeCloud {
+	t.Helper()
+	c := newFakeCloud(t)
+	c.server.Start()
+	return c
 }
 
-func (s *fakeSM) handle(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	s.paths = append(s.paths, r.URL.Path)
-	s.tokens = append(s.tokens, r.Header.Get("X-Auth-Token"))
-	status, body := s.status, s.body
-	s.mu.Unlock()
+func (c *fakeCloud) store() *esv1.SecretStore {
+	spec := validSpec()
+	spec.AuthURL = c.server.URL + "/v3"
+	return secretStore(spec)
+}
 
-	if status != 0 {
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
+// client returns a provider client of the store, built on the real SDK.
+func (c *fakeCloud) client(t *testing.T, provider esv1.Provider, store *esv1.SecretStore) esv1.SecretsClient {
+	t.Helper()
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
+	client, err := provider.NewClient(context.Background(), store, kube, testNamespace)
+	require.NoError(t, err)
+	return client
+}
+
+func (c *fakeCloud) seen() (int, []string, []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.issued, append([]string(nil), c.paths...), append([]string(nil), c.tokens...)
+}
+
+func (c *fakeCloud) fail(statuses ...int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failures = statuses
+}
+
+func (c *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r.URL.Path == "/v3/auth/tokens" {
+		c.issueToken(w, r)
 		return
 	}
-	rest, ok := strings.CutPrefix(r.URL.Path, s.prefix+"/v1/")
+	c.paths = append(c.paths, r.URL.Path)
+	c.tokens = append(c.tokens, r.Header.Get("X-Auth-Token"))
+	if len(c.failures) > 0 {
+		w.WriteHeader(c.failures[0])
+		c.failures = c.failures[1:]
+		return
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, smPrefix+"/v1/")
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	parts := strings.Split(rest, "/")
-	key := parts[0]
-	var value string
-	var version int
-	switch {
-	case len(parts) == 1:
-		plain, found := s.secrets[key]
-		if !found {
-			s.notFound(w, key)
-			return
-		}
-		value, version = plain, 3
-	case len(parts) == 3 && parts[1] == "versions":
-		_, _ = fmt.Sscanf(parts[2], "%d", &version)
-		plain, found := s.versions[key][version]
-		if !found {
-			s.notFound(w, key)
-			return
-		}
-		value = plain
-	default:
-		http.NotFound(w, r)
+	if rest == "" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if len(parts) == 1 {
+	parts := strings.Split(rest, "/")
+	key := parts[0]
+	if len(parts) == 3 && parts[1] == "versions" {
+		var version int
+		_, _ = fmt.Sscanf(parts[2], "%d", &version)
+		if value, found := c.versions[key][version]; found {
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": b64(value), "version_id": version})
+			return
+		}
+	} else if value, found := c.secrets[key]; found {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"name":    key,
-			"version": map[string]any{"value": b64(value), "version_id": version, "is_current": true},
+			"version": map[string]any{"value": b64(value), "version_id": 3, "is_current": true},
 		})
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"value": b64(value), "version_id": version})
-}
-
-func (s *fakeSM) notFound(w http.ResponseWriter, key string) {
 	w.WriteHeader(http.StatusNotFound)
 	_ = json.NewEncoder(w).Encode(map[string]any{"status_text": "NOT_FOUND", "error_text": "secret " + key + " not found"})
 }
 
-// newRealSDKClient builds the provider client on the real SDK against url.
-func newRealSDKClient(t *testing.T, token, url string) *Client {
-	t.Helper()
-	api, err := newSDKClient(token, url, http.DefaultClient)
-	require.NoError(t, err)
-	return &Client{api: api}
+func (c *fakeCloud) issueToken(w http.ResponseWriter, r *http.Request) {
+	c.issued++
+	body, _ := io.ReadAll(r.Body)
+	if !strings.Contains(string(body), `"password":"`+password+`"`) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("X-Subject-Token", fmt.Sprintf("token-%d", c.issued))
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"token": map[string]any{
+		"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		"catalog": []map[string]any{{
+			"type":      "secrets-manager",
+			"endpoints": []map[string]string{{"interface": "public", "url": c.server.URL + smPrefix}},
+		}},
+	}})
 }
 
-func TestSDKClientDecodesBase64Values(t *testing.T) {
-	sm := newFakeSM(t, "")
-	sm.secrets["plain"] = "plain-value"
-	sm.secrets["json"] = `{"user":"admin"}`
-	sm.versions["plain"] = map[int]string{1: "old-value"}
-	client := newRealSDKClient(t, "tok", sm.url())
+func TestSDKClientReadsSecretsFromCatalogAddress(t *testing.T) {
+	cloud := startFakeCloud(t)
+	cloud.secrets["db"] = `{"user":"admin","password":"s3cret"}`
+	cloud.versions["db"] = map[int]string{1: "old-value"}
+	provider := NewProvider()
 	ctx := context.Background()
 
-	got, err := client.GetSecret(ctx, remoteRef("plain", "", ""))
-	require.NoError(t, err)
-	assert.Equal(t, "plain-value", string(got))
-
-	got, err = client.GetSecret(ctx, remoteRef("json", "latest", "user"))
-	require.NoError(t, err)
-	assert.Equal(t, "admin", string(got))
-
-	got, err = client.GetSecret(ctx, remoteRef("plain", "1", ""))
-	require.NoError(t, err)
-	assert.Equal(t, "old-value", string(got))
-
-	paths, tokens := sm.requests()
-	assert.Equal(t, []string{"/v1/plain", "/v1/json", "/v1/plain/versions/1"}, paths)
-	assert.Equal(t, []string{"tok", "tok", "tok"}, tokens)
-}
-
-func TestSDKClientNotFoundWithJSONBody(t *testing.T) {
-	sm := newFakeSM(t, "")
-	client := newRealSDKClient(t, "tok", sm.url())
-
-	_, err := client.GetSecret(context.Background(), remoteRef("absent", "", ""))
-	require.ErrorIs(t, err, esv1.NoSecretErr)
-
-	_, err = client.GetSecret(context.Background(), remoteRef("absent", "7", ""))
-	require.ErrorIs(t, err, esv1.NoSecretErr)
-
-	_, err = client.GetSecretMap(context.Background(), remoteRef("absent", "", ""))
-	require.ErrorIs(t, err, esv1.NoSecretErr)
-}
-
-func TestSDKClientAPIURLWithPath(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		suffix string
-	}{
-		{name: "no trailing slash"},
-		{name: "trailing slash", suffix: "/"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			sm := newFakeSM(t, "/secrets-manager")
-			sm.secrets["plain"] = "plain-value"
-			sm.versions["plain"] = map[int]string{2: "second"}
-			client := newRealSDKClient(t, "tok", sm.url()+tt.suffix)
-
-			got, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
-			require.NoError(t, err)
-			assert.Equal(t, "plain-value", string(got))
-			got, err = client.GetSecret(context.Background(), remoteRef("plain", "2", ""))
-			require.NoError(t, err)
-			assert.Equal(t, "second", string(got))
-
-			paths, _ := sm.requests()
-			assert.Equal(t, []string{"/secrets-manager/v1/plain", "/secrets-manager/v1/plain/versions/2"}, paths)
-		})
-	}
-}
-
-func TestSDKClientBackendErrors(t *testing.T) {
-	tests := []struct {
-		name      string
-		status    int
-		body      string
-		errText   string
-		wantUnaut bool
-	}{
-		{name: "forbidden", status: http.StatusForbidden, body: `{"status_text":"FORBIDDEN","error_text":"no access"}`, errText: "FORBIDDEN"},
-		{name: "server error", status: http.StatusInternalServerError, body: `{"status_text":"INTERNAL_SERVER_ERROR","error_text":"boom"}`, errText: "INTERNAL_SERVER_ERROR"},
-		{name: "non-JSON error body", status: http.StatusBadGateway, body: `<html>bad gateway</html>`, errText: "failed to get secret"},
-		{name: "unauthorized", status: http.StatusUnauthorized, errText: "AUTH_TOKEN_UNAUTHORIZED", wantUnaut: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sm := newFakeSM(t, "")
-			sm.status, sm.body = tt.status, tt.body
-			client := newRealSDKClient(t, "tok", sm.url())
-			invalidated := 0
-			client.onUnauthorized = func() { invalidated++ }
-
-			for _, ref := range []esv1.ExternalSecretDataRemoteRef{remoteRef("any", "", ""), remoteRef("any", "1", "")} {
-				_, err := client.GetSecret(context.Background(), ref)
-				require.ErrorContains(t, err, tt.errText)
-				assert.NotErrorIs(t, err, esv1.NoSecretErr)
-			}
-			if tt.wantUnaut {
-				assert.Equal(t, 2, invalidated)
-			} else {
-				assert.Zero(t, invalidated, "only 401 drops the cached token")
-			}
-
-			result, err := client.Validate()
-			require.Error(t, err)
-			assert.Equal(t, esv1.ValidationResultError, result)
-		})
-	}
-}
-
-// fakeKeystone issues a numbered token on POST /v3/auth/tokens.
-type fakeKeystone struct {
-	server *httptest.Server
-	calls  atomic.Int32
-}
-
-func newFakeKeystone(t *testing.T) *fakeKeystone {
-	t.Helper()
-	ks := &fakeKeystone{}
-	ks.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v3/auth/tokens" {
-			http.NotFound(w, r)
-			return
-		}
-		n := ks.calls.Add(1)
-		w.Header().Set("X-Subject-Token", fmt.Sprintf("token-%d", n))
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"token": map[string]any{
-			"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-			"issued_at":  time.Now().UTC().Format(time.RFC3339),
-		}})
-	}))
-	t.Cleanup(ks.server.Close)
-	return ks
-}
-
-func TestNewClientEndToEndWithFakeKeystoneAndSecretsManager(t *testing.T) {
-	ks := newFakeKeystone(t)
-	sm := newFakeSM(t, "/secrets-manager")
-	sm.secrets["db"] = `{"user":"admin","password":"s3cret"}`
-	provider := &Provider{tokens: common.Tokens(), newAPI: newSDKClient, newHTTPFn: common.NewHTTPClient}
-	spec := validSpec()
-	spec.AuthURL = ks.server.URL + "/v3"
-	spec.APIURL = sm.url()
-	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
-	ctx := context.Background()
-
-	client, err := provider.NewClient(ctx, secretStore(spec), kube, testNamespace)
-	require.NoError(t, err)
+	client := cloud.client(t, provider, cloud.store())
+	issued, paths, _ := cloud.seen()
+	assert.Zero(t, issued, "NewClient sends no requests")
+	assert.Empty(t, paths)
 
 	got, err := client.GetSecret(ctx, remoteRef("db", "", "password"))
 	require.NoError(t, err)
 	assert.Equal(t, "s3cret", string(got))
-	m, err := client.GetSecretMap(ctx, remoteRef("db", "", ""))
+	got, err = client.GetSecret(ctx, remoteRef("db", "1", ""))
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]byte{"user": []byte("admin"), "password": []byte("s3cret")}, m)
-	_, err = client.GetSecret(ctx, remoteRef("absent", "", ""))
-	require.ErrorIs(t, err, esv1.NoSecretErr)
+	assert.Equal(t, "old-value", string(got))
+	for _, ref := range []esv1.ExternalSecretDataRemoteRef{remoteRef("absent", "", ""), remoteRef("absent", "7", "")} {
+		_, err = client.GetSecret(ctx, ref)
+		require.ErrorIs(t, err, esv1.NoSecretErr)
+	}
+	_, err = cloud.client(t, provider, cloud.store()).GetSecret(ctx, remoteRef("db", "", ""))
+	require.NoError(t, err)
 
-	_, tokens := sm.requests()
+	issued, paths, tokens := cloud.seen()
+	assert.Equal(t, 1, issued, "the next client reuses the token")
+	assert.Equal(t, smPrefix+"/v1/db", paths[0])
+	assert.Equal(t, smPrefix+"/v1/db/versions/1", paths[1])
 	for _, token := range tokens {
 		assert.Equal(t, "token-1", token)
 	}
+}
 
-	// A second client for the same store reuses the cached token.
-	_, err = provider.NewClient(ctx, secretStore(spec), kube, testNamespace)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, ks.calls.Load())
+func TestSDKClientReplacesRejectedToken(t *testing.T) {
+	cloud := startFakeCloud(t)
+	cloud.secrets["plain"] = "plain-value"
+	client := cloud.client(t, NewProvider(), cloud.store())
+	cloud.fail(http.StatusUnauthorized)
 
-	// A rejected token is dropped: the next client asks Keystone again.
-	sm.mu.Lock()
-	sm.status = http.StatusUnauthorized
-	sm.mu.Unlock()
-	// "db" was cached by this client, so an uncached key reaches the API.
-	_, err = client.GetSecret(ctx, remoteRef("not-cached", "", ""))
-	require.Error(t, err)
-	sm.mu.Lock()
-	sm.status = 0
-	sm.mu.Unlock()
-	client, err = provider.NewClient(ctx, secretStore(spec), kube, testNamespace)
+	got, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+
 	require.NoError(t, err)
-	assert.EqualValues(t, 2, ks.calls.Load())
-	got, err = client.GetSecret(ctx, remoteRef("db", "", "user"))
+	assert.Equal(t, "plain-value", string(got))
+	_, _, tokens := cloud.seen()
+	assert.Equal(t, []string{"token-1", "token-2"}, tokens)
+}
+
+func TestSDKClientFollowsRetrySettings(t *testing.T) {
+	for name, tt := range map[string]struct {
+		maxRetries int32
+		wantCalls  int
+		wantErr    bool
+	}{
+		"retries enough": {maxRetries: 3, wantCalls: 4},
+		"gives up":       {maxRetries: 1, wantCalls: 2, wantErr: true},
+		"disabled":       {maxRetries: 0, wantCalls: 1, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cloud := startFakeCloud(t)
+			cloud.secrets["plain"] = "plain-value"
+			store := cloud.store()
+			interval := "1ms"
+			store.Spec.RetrySettings = &esv1.SecretStoreRetrySettings{MaxRetries: &tt.maxRetries, RetryInterval: &interval}
+			client := cloud.client(t, NewProvider(), store)
+			cloud.fail(http.StatusInternalServerError, http.StatusBadGateway, http.StatusTooManyRequests)
+
+			_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, esv1.NoSecretErr)
+			} else {
+				require.NoError(t, err)
+			}
+			_, paths, _ := cloud.seen()
+			assert.Len(t, paths, tt.wantCalls)
+		})
+	}
+}
+
+func TestSDKClientValidate(t *testing.T) {
+	cloud := startFakeCloud(t)
+
+	result, err := cloud.client(t, NewProvider(), cloud.store()).Validate()
+
 	require.NoError(t, err)
-	assert.Equal(t, "admin", string(got))
-	_, tokens = sm.requests()
-	assert.Equal(t, "token-2", tokens[len(tokens)-1])
+	assert.Equal(t, esv1.ValidationResultReady, result)
+}
+
+func TestSDKClientValidateWithWrongPassword(t *testing.T) {
+	cloud := startFakeCloud(t)
+	secret := credsSecret()
+	secret.Data["password"] = []byte("wrong")
+	kube := clientfake.NewClientBuilder().WithObjects(secret).Build()
+	client, err := NewProvider().NewClient(context.Background(), cloud.store(), kube, testNamespace)
+	require.NoError(t, err)
+
+	result, err := client.Validate()
+
+	require.ErrorIs(t, err, secretsmanagererrors.ErrInvalidCredentials)
+	assert.Equal(t, esv1.ValidationResultError, result)
+	_, paths, _ := cloud.seen()
+	assert.Empty(t, paths)
+}
+
+func TestSDKClientWrongAuthURLIsNotNoSecret(t *testing.T) {
+	cloud := startFakeCloud(t)
+	store := cloud.store()
+	store.Spec.Provider.Selectel.AuthURL = cloud.server.URL + "/wrong"
+
+	_, err := cloud.client(t, NewProvider(), store).GetSecret(context.Background(), remoteRef("plain", "", ""))
+
+	require.ErrorIs(t, err, secretsmanagererrors.ErrNotFoundStatusText)
+	assert.NotErrorIs(t, err, esv1.NoSecretErr)
 }

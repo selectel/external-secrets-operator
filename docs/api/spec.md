@@ -12825,21 +12825,9 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>AuthURL is the Keystone endpoint used to obtain a token.
+<p>AuthURL is the Keystone endpoint used to obtain a token. The address of Secrets Manager
+is taken from the service catalog of Keystone.
 Defaults to <a href="https://cloud.api.selcloud.ru/identity/v3">https://cloud.api.selcloud.ru/identity/v3</a>.</p>
-</td>
-</tr>
-<tr>
-<td>
-<code>apiURL</code></br>
-<em>
-string
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>APIURL is the Selectel Secrets Manager endpoint.
-Defaults to <a href="https://cloud.api.selcloud.ru/secrets-manager/">https://cloud.api.selcloud.ru/secrets-manager/</a>.</p>
 </td>
 </tr>
 <tr>
@@ -12886,7 +12874,7 @@ SelectelAuth
 </td>
 <td>
 <em>(Optional)</em>
-<p>PEM encoded CA bundle used to validate the TLS certificates of authURL and apiURL.
+<p>PEM encoded CA bundle used to validate the TLS certificates of authURL and of Secrets Manager.
 If not set the system root certificates are used to validate the TLS connection.</p>
 </td>
 </tr>
@@ -12901,7 +12889,7 @@ CAProvider
 </td>
 <td>
 <em>(Optional)</em>
-<p>The provider for the CA bundle to use to validate the TLS certificates of authURL and apiURL.</p>
+<p>The provider for the CA bundle to use to validate the TLS certificates of authURL and of Secrets Manager.</p>
 </td>
 </tr>
 </tbody>

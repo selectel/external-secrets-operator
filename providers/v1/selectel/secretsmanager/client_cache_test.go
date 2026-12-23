@@ -22,7 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
@@ -38,7 +37,6 @@ import (
 type scriptedAPI struct {
 	errs     []error
 	value    string
-	gate     chan struct{} // when set, Get waits until it is closed
 	getCalls atomic.Int32
 	verCalls atomic.Int32
 	listCall atomic.Int32
@@ -53,9 +51,6 @@ func (s *scriptedAPI) next(counter *atomic.Int32) error {
 }
 
 func (s *scriptedAPI) Get(_ context.Context, key string) (secrets.Secret, error) {
-	if s.gate != nil {
-		<-s.gate
-	}
 	if err := s.next(&s.getCalls); err != nil {
 		return secrets.Secret{}, err
 	}
@@ -78,7 +73,7 @@ func smError(err error) error { return secretsmanagererrors.Error{Err: err, Desc
 func TestGetSecretIsCachedPerKeyAndVersion(t *testing.T) {
 	ctx := context.Background()
 	api := &scriptedAPI{value: b64("v")}
-	client := &Client{api: api}
+	client := newClient(api)
 
 	for _, ref := range []esv1.ExternalSecretDataRemoteRef{
 		remoteRef("k", "", ""), remoteRef("k", "latest", ""), remoteRef("k", "LATEST", "p"),
@@ -103,7 +98,7 @@ func TestGetSecretIsCachedPerKeyAndVersion(t *testing.T) {
 
 func TestGetSecretMapUsesCache(t *testing.T) {
 	api := &scriptedAPI{value: b64(`{"a":"1","b":"2"}`)}
-	client := &Client{api: api}
+	client := newClient(api)
 	ctx := context.Background()
 
 	_, err := client.GetSecretMap(ctx, remoteRef("k", "", ""))
@@ -117,7 +112,7 @@ func TestGetSecretMapUsesCache(t *testing.T) {
 
 func TestCacheDoesNotKeepFailures(t *testing.T) {
 	api := &scriptedAPI{value: b64("v"), errs: []error{smError(secretsmanagererrors.ErrNotFoundStatusText)}}
-	client := &Client{api: api}
+	client := newClient(api)
 	ctx := context.Background()
 
 	_, err := client.GetSecret(ctx, remoteRef("k", "", ""))
@@ -129,36 +124,23 @@ func TestCacheDoesNotKeepFailures(t *testing.T) {
 	assert.Equal(t, int32(2), api.getCalls.Load())
 }
 
-func TestCachedValueIsNotChangedByCaller(t *testing.T) {
-	client := &Client{api: &scriptedAPI{value: b64("value")}}
+func TestChangingSecretMapDoesNotChangeCache(t *testing.T) {
+	const value = `{"text":"abc","number":123,"object":{"a":1},"list":[1,2]}`
+	api := &scriptedAPI{value: b64(value)}
+	client := newClient(api)
 	ctx := context.Background()
 
-	first, err := client.GetSecret(ctx, remoteRef("k", "", ""))
+	got, err := client.GetSecretMap(ctx, remoteRef("k", "", ""))
 	require.NoError(t, err)
-	first[0] = 'X'
-	second, err := client.GetSecret(ctx, remoteRef("k", "", ""))
-
-	require.NoError(t, err)
-	assert.Equal(t, "value", string(second))
-}
-
-func TestConcurrentGetsShareOneRequest(t *testing.T) {
-	api := &scriptedAPI{value: b64("v"), gate: make(chan struct{})}
-	client := &Client{api: api}
-	const readers = 8
-
-	var wg sync.WaitGroup
-	for range readers {
-		wg.Go(func() {
-			got, err := client.GetSecret(context.Background(), remoteRef("k", "", ""))
-			assert.NoError(t, err)
-			assert.Equal(t, "v", string(got))
-		})
+	for _, field := range got {
+		for i := range field {
+			field[i] = 'X'
+		}
 	}
-	time.Sleep(20 * time.Millisecond)
-	close(api.gate)
-	wg.Wait()
+	cached, err := client.GetSecret(ctx, remoteRef("k", "", ""))
 
+	require.NoError(t, err)
+	assert.Equal(t, value, string(cached))
 	assert.Equal(t, int32(1), api.getCalls.Load())
 }
 
@@ -169,7 +151,7 @@ func TestCacheHitIsLogged(t *testing.T) {
 	})
 	sink := testLogs
 	sink.reset()
-	client := &Client{api: &scriptedAPI{value: b64("v")}}
+	client := newClient(&scriptedAPI{value: b64("v")})
 	ctx := context.Background()
 
 	_, err := client.GetSecret(ctx, remoteRef("k", "", ""))

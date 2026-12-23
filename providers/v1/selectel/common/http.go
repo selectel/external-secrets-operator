@@ -18,20 +18,16 @@ package common
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
-	"sync"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	"github.com/external-secrets/external-secrets/runtime/cache"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 )
 
@@ -59,36 +55,9 @@ func FetchCABundle(
 	return ca, nil
 }
 
-// httpClients caches the HTTP clients per store, so reconciliations reuse idle connections instead of
-// leaving one transport with open connections per NewClient call. The client is replaced when the
-// store or its CA bundle changes (the CA can change in its Secret without a new ResourceVersion of
-// the store), and an evicted client closes its idle connections, so rotated CAs and deleted stores
-// do not pile up transports.
-var (
-	httpClientsMu sync.Mutex
-	httpClients   = cache.Must(cacheSize, func(httpClient *http.Client) { httpClient.CloseIdleConnections() })
-)
-
-// NewHTTPClient returns the HTTP client of the store for Keystone and Selectel API calls. A non-empty
-// caBundle replaces the system roots. The client of a store is shared while its version and caBundle
-// stay the same and must not be closed by the caller.
-func NewHTTPClient(store StoreRef, caBundle []byte) (*http.Client, error) {
-	caHash := sha256.Sum256(caBundle)
-	version := store.Version + "/" + hex.EncodeToString(caHash[:])
-	httpClientsMu.Lock()
-	defer httpClientsMu.Unlock()
-	if httpClient, ok := httpClients.Get(version, store.Key); ok {
-		return httpClient, nil
-	}
-	httpClient, err := buildHTTPClient(caBundle)
-	if err != nil {
-		return nil, err
-	}
-	httpClients.Add(version, store.Key, httpClient)
-	return httpClient, nil
-}
-
-func buildHTTPClient(caBundle []byte) (*http.Client, error) {
+// NewHTTPClient builds an HTTP client for Keystone and Selectel API calls. A non-empty caBundle
+// replaces the system roots.
+func NewHTTPClient(caBundle []byte) (*http.Client, error) {
 	transport, err := esutils.CloneDefaultHTTPTransport()
 	if err != nil {
 		return nil, fmt.Errorf("failed to build HTTP transport: %w", err)

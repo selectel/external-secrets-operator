@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/selectel/secretsmanager-go"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -35,19 +37,51 @@ const errSelectelProvider = "selectel provider: %w"
 
 var _ esv1.Provider = &Provider{}
 
-// newSecretsAPI builds the Secrets Manager SDK client for a Keystone token.
-type newSecretsAPI func(token, apiURL string, httpClient *http.Client) (secretsAPI, error)
+// clientCacheSize bounds the SDK clients kept by the provider. When a cluster uses more combinations of
+// credentials, CA and retry settings, the least recently used one only gets a new client and token.
+const clientCacheSize = 1 << 9
+
+// newSecretsAPI builds the Secrets Manager SDK client of a service user.
+type newSecretsAPI func(
+	user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
+) (secretsAPI, error)
+
+// clientKey is everything an SDK client is built from: a change of any of it gets a new client.
+type clientKey struct {
+	user     secretsmanager.ServiceUserCredentials
+	caBundle string
+	policy   secretsmanager.RetryPolicy
+}
+
+// sdkClient is a cached SDK client and the HTTP client it sends requests with.
+type sdkClient struct {
+	api        secretsAPI
+	httpClient *http.Client
+}
 
 // Provider implements the Selectel Secrets Manager provider.
 type Provider struct {
-	tokens    common.TokenSource
-	newAPI    newSecretsAPI
-	newHTTPFn func(store common.StoreRef, caBundle []byte) (*http.Client, error)
+	newAPI newSecretsAPI
+
+	// clients keeps the SDK clients, which hold the Keystone token, so that it is reused across
+	// reconciliations.
+	clients *lru.Cache[clientKey, sdkClient]
+	mu      sync.Mutex // makes the lookup and the creation of a client one step
 }
 
 // NewProvider constructs a new Selectel provider.
 func NewProvider() esv1.Provider {
-	return &Provider{tokens: common.Tokens(), newAPI: newSDKClient, newHTTPFn: common.NewHTTPClient}
+	return newProvider(clientCacheSize)
+}
+
+func newProvider(size int) *Provider {
+	clients, err := lru.NewWithEvict(size, func(_ clientKey, client sdkClient) {
+		client.httpClient.CloseIdleConnections()
+	})
+	if err != nil {
+		panic(fmt.Sprintf("selectel provider: client cache: %v", err)) // only a non-positive size
+	}
+	return &Provider{newAPI: newSDKClient, clients: clients}
 }
 
 // ProviderSpec returns a sample Selectel provider spec.
@@ -81,13 +115,14 @@ func (p *Provider) ValidateStore(store esv1.GenericStore) (admission.Warnings, e
 	if err := common.ValidateSpec(store, spec); err != nil {
 		return nil, err
 	}
-	if _, err := common.NewRetrier(store.GetSpec().RetrySettings); err != nil {
+	if _, err := common.NewRetryPolicy(store.GetSpec().RetrySettings); err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
 	return nil, nil
 }
 
-// NewClient creates a new Selectel Secrets Manager client.
+// NewClient creates a new Selectel Secrets Manager client. It sends no requests to Selectel: the SDK
+// issues the token on the first request.
 func (p *Provider) NewClient(
 	ctx context.Context, store esv1.GenericStore, kube client.Client, namespace string,
 ) (esv1.SecretsClient, error) {
@@ -96,7 +131,7 @@ func (p *Provider) NewClient(
 	if _, err := p.ValidateStore(store); err != nil {
 		return nil, fmt.Errorf("invalid store: %w", err)
 	}
-	retrier, err := common.NewRetrier(store.GetSpec().RetrySettings)
+	policy, err := common.NewRetryPolicy(store.GetSpec().RetrySettings)
 	if err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
@@ -104,33 +139,38 @@ func (p *Provider) NewClient(
 	if err != nil {
 		return nil, err
 	}
-	creds, err := common.ResolveCredentials(ctx, spec, store.GetKind(), namespace, kube)
+	user, err := common.ResolveCredentials(ctx, spec, store.GetKind(), namespace, kube)
 	if err != nil {
 		return nil, err
 	}
-	ref := common.NewStoreRef(store)
 	caBundle, err := common.FetchCABundle(ctx, spec, store.GetKind(), namespace, kube)
 	if err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
-	httpClient, err := p.newHTTPFn(ref, caBundle)
+	api, err := p.secretsClient(clientKey{user: user, caBundle: string(caBundle), policy: policy})
 	if err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
-	var token string
-	err = retrier.Do(ctx, common.CallIssueToken, func() error {
-		var tokenErr error
-		token, tokenErr = p.tokens.Token(ctx, ref, creds, httpClient)
-		return tokenErr
-	})
-	if err != nil {
-		return nil, fmt.Errorf(errSelectelProvider, err)
+	return newClient(api), nil
+}
+
+// secretsClient returns the cached SDK client of the key or builds it.
+func (p *Provider) secretsClient(key clientKey) (secretsAPI, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cached, ok := p.clients.Get(key); ok {
+		return cached.api, nil
 	}
-	api, err := p.newAPI(token, spec.APIURL, httpClient)
+	httpClient, err := common.NewHTTPClient([]byte(key.caBundle))
 	if err != nil {
-		return nil, fmt.Errorf(errSelectelProvider, err)
+		return nil, err
 	}
-	return &Client{api: api, retrier: retrier, onUnauthorized: func() { p.tokens.Invalidate(ref, token) }}, nil
+	api, err := p.newAPI(key.user, key.policy, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	p.clients.Add(key, sdkClient{api: api, httpClient: httpClient})
+	return api, nil
 }
 
 func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {
@@ -144,15 +184,14 @@ func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {
 	return spec.Provider.Selectel, nil
 }
 
-func newSDKClient(token, apiURL string, httpClient *http.Client) (secretsAPI, error) {
-	opts := []secretsmanager.ClientOption{
-		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{KeystoneToken: token}),
+func newSDKClient(
+	user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
+) (secretsAPI, error) {
+	sdk, err := secretsmanager.New(
+		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUser: &user}),
 		secretsmanager.WithCustomHTTPClient(httpClient),
-	}
-	if apiURL != "" {
-		opts = append(opts, secretsmanager.WithCustomURLSecrets(apiURL))
-	}
-	sdk, err := secretsmanager.New(opts...)
+		secretsmanager.WithRetryPolicy(policy),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Secrets Manager client: %w", err)
 	}

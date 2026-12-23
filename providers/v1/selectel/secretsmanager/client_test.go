@@ -91,7 +91,7 @@ func newTestClient() (*Client, *fakeAPI) {
 			"json":  {1: b64(`{"user":"first"}`), 2: b64(`{"nested":{"a":"x","b":2},"list":[1,2]}`)},
 		},
 	}
-	return &Client{api: api}, api
+	return newClient(api), api
 }
 
 func TestGetSecret(t *testing.T) {
@@ -289,32 +289,6 @@ func TestGetAllSecretsGetError(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-func TestGetSecretUnauthorizedInvalidatesToken(t *testing.T) {
-	invalidated := 0
-	client := &Client{
-		api:            &fakeAPI{getErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}},
-		onUnauthorized: func() { invalidated++ },
-	}
-
-	_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
-
-	require.Error(t, err)
-	assert.Equal(t, 1, invalidated)
-}
-
-func TestGetSecretUnauthorizedStatusTextInvalidatesToken(t *testing.T) {
-	invalidated := 0
-	client := &Client{
-		api:            &fakeAPI{getErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrUnauthorizedStatusText}},
-		onUnauthorized: func() { invalidated++ },
-	}
-
-	_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
-
-	require.Error(t, err)
-	assert.Equal(t, 1, invalidated)
-}
-
 func TestGetSecretMapWithPropertyAndVersion(t *testing.T) {
 	ctx := context.Background()
 	client, _ := newTestClient()
@@ -354,18 +328,21 @@ func TestGetSecretMapWithPropertyAndVersion(t *testing.T) {
 
 func TestGetSecretBackendErrorsAreNotNoSecret(t *testing.T) {
 	for name, cause := range map[string]error{
-		"forbidden": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrForbiddenStatusText},
-		"internal":  secretsmanagererrors.Error{Err: secretsmanagererrors.ErrInternalErrorStatusText},
+		"forbidden":    secretsmanagererrors.Error{Err: secretsmanagererrors.ErrForbiddenStatusText},
+		"internal":     secretsmanagererrors.Error{Err: secretsmanagererrors.ErrInternalErrorStatusText},
+		"unauthorized": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized},
+		// Keystone answers 404 for a wrong authURL: the secret must not be taken for deleted.
+		"keystone not found": secretsmanagererrors.Error{
+			Err: secretsmanagererrors.ErrNotFoundStatusText, Desc: "keystone: HTTP status 404",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			invalidated := 0
-			client := &Client{api: &fakeAPI{getErr: cause}, onUnauthorized: func() { invalidated++ }}
+			client := newClient(&fakeAPI{getErr: cause})
 
 			_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
 
 			require.ErrorIs(t, err, cause)
 			assert.NotErrorIs(t, err, esv1.NoSecretErr)
-			assert.Zero(t, invalidated)
 		})
 	}
 }

@@ -20,11 +20,15 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
+	"github.com/selectel/secretsmanager-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -33,7 +37,6 @@ import (
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
 	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
-	"github.com/external-secrets/external-secrets/runtime/cache"
 )
 
 const testNamespace = "default"
@@ -98,10 +101,9 @@ func TestValidateStore(t *testing.T) {
 			s.Auth.SecretRef.Password.Namespace = &ns
 			return s
 		}())},
-		{name: "valid custom urls", store: secretStore(func() *esv1.SelectelProvider {
+		{name: "valid custom auth url", store: secretStore(func() *esv1.SelectelProvider {
 			s := validSpec()
 			s.AuthURL = "https://keystone.example.com/v3"
-			s.APIURL = "https://sm.example.com/secrets-manager/"
 			return s
 		}())},
 		{name: "nil store", store: nil, errText: "store is nil"},
@@ -131,11 +133,6 @@ func TestValidateStore(t *testing.T) {
 			s.AuthURL = "keystone"
 			return s
 		}()), errText: "authURL must be an absolute"},
-		{name: "bad api url", store: secretStore(func() *esv1.SelectelProvider {
-			s := validSpec()
-			s.APIURL = "ftp://x"
-			return s
-		}()), errText: "apiURL must be an absolute"},
 		{name: "namespaced store with foreign namespace", store: secretStore(func() *esv1.SelectelProvider {
 			s := validSpec()
 			s.Auth.SecretRef.Username.Namespace = &ns
@@ -172,24 +169,24 @@ func TestValidateStore(t *testing.T) {
 	}
 }
 
-type recordingTokens struct {
-	gotStore common.StoreRef
-	got      common.Credentials
-	token    string
-	err      error
-
-	invalidated      []string
-	invalidatedStore common.StoreRef
+// recordedClient is what the provider built one SDK client from.
+type recordedClient struct {
+	user       secretsmanager.ServiceUserCredentials
+	policy     secretsmanager.RetryPolicy
+	httpClient *http.Client
 }
 
-func (r *recordingTokens) Token(_ context.Context, store common.StoreRef, creds common.Credentials, _ *http.Client) (string, error) {
-	r.gotStore, r.got = store, creds
-	return r.token, r.err
-}
-
-func (r *recordingTokens) Invalidate(store common.StoreRef, rejected string) {
-	r.invalidatedStore = store
-	r.invalidated = append(r.invalidated, rejected)
+// recordingProvider is a provider that builds fake SDK clients and records what they were built from.
+func recordingProvider() (*Provider, *[]recordedClient) {
+	built := &[]recordedClient{}
+	provider := newProvider(clientCacheSize)
+	provider.newAPI = func(
+		user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
+	) (secretsAPI, error) {
+		*built = append(*built, recordedClient{user: user, policy: policy, httpClient: httpClient})
+		return &fakeAPI{}, nil
+	}
+	return provider, built
 }
 
 func credsSecret() *corev1.Secret {
@@ -202,138 +199,203 @@ func credsSecret() *corev1.Secret {
 }
 
 func TestNewClient(t *testing.T) {
-	var gotToken, gotURL string
-	tokens := &recordingTokens{token: "tok"}
-	provider := &Provider{
-		tokens: tokens,
-		newAPI: func(token, apiURL string, _ *http.Client) (secretsAPI, error) {
-			gotToken, gotURL = token, apiURL
-			return &fakeAPI{}, nil
-		},
-		newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
-	}
-	spec := validSpec()
-	spec.APIURL = "https://sm.example.com/"
+	provider, built := recordingProvider()
 	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
 
-	client, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+	client, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
+
 	require.NoError(t, err)
 	assert.IsType(t, &Client{}, client)
-	assert.Equal(t, "tok", gotToken)
-	assert.Equal(t, "https://sm.example.com/", gotURL)
-	assert.Equal(t, common.Credentials{
-		AuthURL: "https://cloud.api.selcloud.ru/identity/v3", AccountID: "123456", ProjectID: "project-1", Username: "svc", Password: "pa55",
-	}, tokens.got)
+	require.Len(t, *built, 1)
+	assert.Equal(t, secretsmanager.ServiceUserCredentials{
+		AccountID: "123456", ProjectID: "project-1", Username: "svc", Password: "pa55",
+	}, (*built)[0].user, "an empty authURL is left to the SDK default")
+	assert.Equal(t, secretsmanager.RetryPolicy{
+		MaxRetries: common.DefaultMaxRetries, Interval: common.DefaultRetryInterval,
+	}, (*built)[0].policy)
 }
 
-func TestNewClientCachesTokenByStoreAndResourceVersion(t *testing.T) {
-	tokens := &recordingTokens{token: "token-1"}
-	provider := &Provider{
-		tokens:    tokens,
-		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
-		newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
+// sdkAPI returns the SDK client behind a provider client.
+func sdkAPI(t *testing.T, client esv1.SecretsClient, err error) secretsAPI {
+	t.Helper()
+	require.NoError(t, err)
+	return client.(*Client).api
+}
+
+func TestNewClientSharesSDKClientPerCredentials(t *testing.T) {
+	ctx := context.Background()
+	provider, built := recordingProvider()
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
+	other := secretStore(validSpec())
+	other.Name, other.ResourceVersion = "other", "7"
+
+	first, err := provider.NewClient(ctx, secretStore(validSpec()), kube, testNamespace)
+	firstAPI := sdkAPI(t, first, err)
+	second, err := provider.NewClient(ctx, secretStore(validSpec()), kube, testNamespace)
+	assert.Same(t, firstAPI, sdkAPI(t, second, err), "reconciliations share the SDK client")
+	third, err := provider.NewClient(ctx, other, kube, testNamespace)
+	assert.Same(t, firstAPI, sdkAPI(t, third, err), "stores with equal settings share the SDK client")
+
+	assert.NotSame(t, first, second, "the cache of read secrets is not shared")
+	assert.Len(t, *built, 1)
+}
+
+func TestNewClientConcurrentCallsShareOneSDKClient(t *testing.T) {
+	provider, built := recordingProvider()
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
+	const callers = 16
+
+	apis := make([]secretsAPI, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			client, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
+			if assert.NoError(t, err) {
+				apis[i] = client.(*Client).api
+			}
+		})
 	}
+	wg.Wait()
+
+	assert.Len(t, *built, 1)
+	for _, api := range apis {
+		assert.Same(t, apis[0], api)
+	}
+}
+
+func TestNewClientBuildsNewSDKClientForChangedSettings(t *testing.T) {
+	ctx := context.Background()
+	retries, interval := int32(4), "2s"
+	secret := func(password string) *corev1.Secret {
+		s := credsSecret()
+		s.Data["password"] = []byte(password)
+		return s
+	}
+	tests := []struct {
+		name     string
+		password string
+		change   func(*esv1.SecretStore)
+	}{
+		{name: "password", password: "rotated"},
+		{name: "authURL", change: func(s *esv1.SecretStore) { s.Spec.Provider.Selectel.AuthURL = "https://keystone.example.com/v3" }},
+		{name: "projectID", change: func(s *esv1.SecretStore) { s.Spec.Provider.Selectel.ProjectID = "project-2" }},
+		{name: "accountID", change: func(s *esv1.SecretStore) { s.Spec.Provider.Selectel.AccountID = "654321" }},
+		{name: "caBundle", change: func(s *esv1.SecretStore) { s.Spec.Provider.Selectel.CABundle = testCAPEM(t) }},
+		{name: "maxRetries", change: func(s *esv1.SecretStore) {
+			s.Spec.RetrySettings = &esv1.SecretStoreRetrySettings{MaxRetries: &retries}
+		}},
+		{name: "retryInterval", change: func(s *esv1.SecretStore) {
+			s.Spec.RetrySettings = &esv1.SecretStoreRetrySettings{RetryInterval: &interval}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, built := recordingProvider()
+			kube := clientfake.NewClientBuilder().WithObjects(secret("pa55")).Build()
+			first, err := provider.NewClient(ctx, secretStore(validSpec()), kube, testNamespace)
+			firstAPI := sdkAPI(t, first, err)
+
+			store := secretStore(validSpec())
+			if tt.change != nil {
+				tt.change(store)
+			}
+			if tt.password != "" {
+				kube = clientfake.NewClientBuilder().WithObjects(secret(tt.password)).Build()
+			}
+			second, err := provider.NewClient(ctx, store, kube, testNamespace)
+
+			assert.NotSame(t, firstAPI, sdkAPI(t, second, err))
+			assert.Len(t, *built, 2)
+		})
+	}
+}
+
+func TestEvictedSDKClientClosesIdleConnections(t *testing.T) {
+	var closed atomic.Int32
+	sm := newFakeCloud(t)
+	sm.server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	sm.server.Start()
+	provider := newProvider(1)
 	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
 
-	t.Run("store", func(t *testing.T) {
-		store := secretStore(validSpec())
-		store.ResourceVersion = "42"
-		_, err := provider.NewClient(context.Background(), store, kube, testNamespace)
-		require.NoError(t, err)
-		assert.Equal(t, cache.Key{Name: "store", Namespace: testNamespace, Kind: esv1.SecretStoreKind}, tokens.gotStore.Key)
-		assert.Equal(t, "42", tokens.gotStore.Version)
-	})
-	t.Run("cluster store is the same for every namespace", func(t *testing.T) {
-		spec := validSpec()
-		credsNamespace := testNamespace
-		spec.Auth.SecretRef.Username.Namespace = &credsNamespace
-		spec.Auth.SecretRef.Password.Namespace = &credsNamespace
-		_, err := provider.NewClient(context.Background(), clusterStore(spec), kube, "app-ns")
-		require.NoError(t, err)
-		assert.Equal(t, cache.Key{Name: "store", Kind: esv1.ClusterSecretStoreKind}, tokens.gotStore.Key)
-	})
-	t.Run("a rejected token is invalidated in the same store", func(t *testing.T) {
-		api := &fakeAPI{listErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}}
-		unauthorized := &Provider{
-			tokens:    tokens,
-			newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return api, nil },
-			newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
-		}
-		store := secretStore(validSpec())
-		store.ResourceVersion = "43"
-		client, err := unauthorized.NewClient(context.Background(), store, kube, testNamespace)
-		require.NoError(t, err)
-		_, err = client.Validate()
-		require.Error(t, err)
-		assert.Equal(t, tokens.gotStore, tokens.invalidatedStore)
-	})
+	client, err := provider.NewClient(context.Background(), sm.store(), kube, testNamespace)
+	require.NoError(t, err)
+	_, err = client.Validate()
+	require.NoError(t, err)
+	require.Zero(t, closed.Load(), "the connection stays open for the next request")
+
+	evicting := sm.store()
+	evicting.Spec.Provider.Selectel.ProjectID = "project-2"
+	_, err = provider.NewClient(context.Background(), evicting, kube, testNamespace)
+	require.NoError(t, err)
+
+	assert.Eventually(t, func() bool { return closed.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the idle connection of the evicted client is closed")
 }
 
 func TestNewClientErrors(t *testing.T) {
-	newProvider := func(tokens common.TokenSource) *Provider {
-		return &Provider{
-			tokens:    tokens,
-			newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
-			newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
-		}
-	}
+	ctx := context.Background()
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
 	t.Run("missing credentials secret", func(t *testing.T) {
-		kube := clientfake.NewClientBuilder().Build()
-		provider := newProvider(&recordingTokens{})
-		_, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
+		provider, _ := recordingProvider()
+		_, err := provider.NewClient(ctx, secretStore(validSpec()), clientfake.NewClientBuilder().Build(), testNamespace)
 		require.ErrorContains(t, err, "username")
 	})
-	t.Run("keystone failure", func(t *testing.T) {
-		kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
-		tokens := &recordingTokens{err: errors.New("keystone down")}
-		_, err := newProvider(tokens).NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
-		require.ErrorContains(t, err, "keystone down")
-	})
-	t.Run("invalid spec fails before any network call", func(t *testing.T) {
-		kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
-		tokens := &recordingTokens{token: "tok"}
+	t.Run("invalid spec", func(t *testing.T) {
+		provider, built := recordingProvider()
 		spec := validSpec()
 		spec.ProjectID = ""
-		_, err := newProvider(tokens).NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+		_, err := provider.NewClient(ctx, secretStore(spec), kube, testNamespace)
 		require.ErrorContains(t, err, "invalid store")
-		assert.Equal(t, common.Credentials{}, tokens.got, "Keystone is not called")
+		assert.Empty(t, *built)
+	})
+	t.Run("invalid ca bundle", func(t *testing.T) {
+		provider, built := recordingProvider()
+		spec := validSpec()
+		spec.CABundle = []byte("not a certificate")
+		_, err := provider.NewClient(ctx, secretStore(spec), kube, testNamespace)
+		require.ErrorContains(t, err, "ca bundle")
+		assert.Empty(t, *built)
+	})
+	t.Run("SDK client failure is not cached", func(t *testing.T) {
+		provider, _ := recordingProvider()
+		calls := 0
+		provider.newAPI = func(
+			secretsmanager.ServiceUserCredentials, secretsmanager.RetryPolicy, *http.Client,
+		) (secretsAPI, error) {
+			calls++
+			return nil, errors.New("sdk failure")
+		}
+		for range 2 {
+			_, err := provider.NewClient(ctx, secretStore(validSpec()), kube, testNamespace)
+			require.ErrorContains(t, err, "sdk failure")
+		}
+		assert.Equal(t, 2, calls)
 	})
 	t.Run("no provider", func(t *testing.T) {
-		_, err := newProvider(&recordingTokens{}).NewClient(context.Background(), &esv1.SecretStore{}, nil, testNamespace)
+		provider, _ := recordingProvider()
+		_, err := provider.NewClient(ctx, &esv1.SecretStore{}, nil, testNamespace)
 		require.ErrorContains(t, err, "provider selectel is nil")
 	})
 }
 
-func TestUnauthorizedInvalidatesCachedToken(t *testing.T) {
-	var gotToken string
-	tokens := &recordingTokens{token: "token-1"}
-	api := &fakeAPI{listErr: secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized}}
-	provider := &Provider{
-		tokens: tokens,
-		newAPI: func(token string, _ string, _ *http.Client) (secretsAPI, error) {
-			gotToken = token
-			return api, nil
-		},
-		newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
+func TestValidateStoreRejectsInvalidRetrySettings(t *testing.T) {
+	bad, negative := "soon", int32(-1)
+	for name, settings := range map[string]*esv1.SecretStoreRetrySettings{
+		"bad interval":     {RetryInterval: &bad},
+		"negative retries": {MaxRetries: &negative},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := secretStore(validSpec())
+			store.Spec.RetrySettings = settings
+			_, err := (&Provider{}).ValidateStore(store)
+			require.ErrorContains(t, err, "retrySettings")
+		})
 	}
-	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
-	newClient := func() esv1.SecretsClient {
-		client, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
-		require.NoError(t, err)
-		return client
-	}
-
-	client := newClient()
-	require.Equal(t, "token-1", gotToken)
-
-	result, err := client.Validate()
-	require.Error(t, err)
-	assert.Equal(t, esv1.ValidationResultError, result)
-	assert.Equal(t, []string{"token-1"}, tokens.invalidated, "the rejected token is invalidated")
-
-	tokens.token = "token-2"
-	newClient()
-	assert.Equal(t, "token-2", gotToken, "after 401 the next client gets a new token")
 }
 
 // testCAPEM returns the PEM certificate of a throwaway TLS server.
@@ -344,52 +406,41 @@ func testCAPEM(t *testing.T) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 }
 
-func TestNewClientPassesCABundleToHTTPClient(t *testing.T) {
-	var gotCA []byte
-	provider := &Provider{
-		tokens: &recordingTokens{token: "tok"},
-		newAPI: func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
-		newHTTPFn: func(_ common.StoreRef, ca []byte) (*http.Client, error) {
-			gotCA = ca
-			return &http.Client{}, nil
-		},
-	}
-	inline := testCAPEM(t)
-	fromSecret := testCAPEM(t)
-	caSecret := &corev1.Secret{Data: map[string][]byte{"ca.crt": fromSecret}}
+func TestNewClientUsesCABundle(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	caSecret := &corev1.Secret{Data: map[string][]byte{"ca.crt": caPEM}}
 	caSecret.Name = "ca"
 	caSecret.Namespace = testNamespace
 	kube := clientfake.NewClientBuilder().WithObjects(credsSecret(), caSecret).Build()
 
-	t.Run("caBundle", func(t *testing.T) {
-		spec := validSpec()
-		spec.CABundle = inline
-		_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
-		require.NoError(t, err)
-		assert.Equal(t, inline, gotCA)
-	})
-	t.Run("caProvider", func(t *testing.T) {
-		spec := validSpec()
-		spec.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt"}
-		_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
-		require.NoError(t, err)
-		assert.Equal(t, fromSecret, gotCA)
-	})
-	t.Run("none", func(t *testing.T) {
-		_, err := provider.NewClient(context.Background(), secretStore(validSpec()), kube, testNamespace)
-		require.NoError(t, err)
-		assert.Empty(t, gotCA)
-	})
+	for name, change := range map[string]func(*esv1.SelectelProvider){
+		"caBundle": func(s *esv1.SelectelProvider) { s.CABundle = caPEM },
+		"caProvider": func(s *esv1.SelectelProvider) {
+			s.CAProvider = &esv1.CAProvider{Type: esv1.CAProviderTypeSecret, Name: "ca", Key: "ca.crt"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider, built := recordingProvider()
+			spec := validSpec()
+			change(spec)
+
+			_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+
+			require.NoError(t, err)
+			resp, err := (*built)[0].httpClient.Get(server.URL)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+		})
+	}
 }
 
 func TestNewClientClusterSecretStoreReadsCredentialsFromRefNamespace(t *testing.T) {
 	credsNamespace := "creds-ns"
-	tokens := &recordingTokens{token: "tok"}
-	provider := &Provider{
-		tokens:    tokens,
-		newAPI:    func(string, string, *http.Client) (secretsAPI, error) { return &fakeAPI{}, nil },
-		newHTTPFn: func(common.StoreRef, []byte) (*http.Client, error) { return &http.Client{}, nil },
-	}
+	provider, built := recordingProvider()
 	secret := credsSecret()
 	secret.Namespace = credsNamespace
 	secret.Data["username"] = []byte("cluster-svc")
@@ -403,8 +454,9 @@ func TestNewClientClusterSecretStoreReadsCredentialsFromRefNamespace(t *testing.
 		_, err := provider.NewClient(context.Background(), clusterStore(spec), kube, "app-ns")
 
 		require.NoError(t, err)
-		assert.Equal(t, "cluster-svc", tokens.got.Username)
-		assert.Equal(t, "pa55", tokens.got.Password)
+		require.Len(t, *built, 1)
+		assert.Equal(t, "cluster-svc", (*built)[0].user.Username)
+		assert.Equal(t, "pa55", (*built)[0].user.Password)
 	})
 	t.Run("reference without namespace", func(t *testing.T) {
 		_, err := provider.NewClient(context.Background(), clusterStore(validSpec()), kube, "app-ns")

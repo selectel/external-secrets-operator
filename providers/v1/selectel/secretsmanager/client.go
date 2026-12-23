@@ -17,31 +17,27 @@ limitations under the License.
 package secretsmanager
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/selectel/secretsmanager-go/secretsmanagererrors"
 	"github.com/selectel/secretsmanager-go/service/secrets"
 	"github.com/tidwall/gjson"
-	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
-	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
 	"github.com/external-secrets/external-secrets/runtime/find"
 	"github.com/external-secrets/external-secrets/runtime/metrics"
 )
 
 // Metrics constants identify the Selectel provider and its API calls.
 const (
-	ProviderSelectel        = common.ProviderLabel
+	ProviderSelectel        = "Selectel/SecretsManager"
 	CallSelectelGet         = "GetSecret"
 	CallSelectelGetVer      = "GetSecretVersion"
 	CallSelectelListSecrets = "ListSecrets"
@@ -73,18 +69,13 @@ type secretsAPI interface {
 // Client is a read-only Selectel Secrets Manager client.
 type Client struct {
 	api secretsAPI
-	// onUnauthorized drops the cached token when the API rejects it; may be nil.
-	onUnauthorized func()
-	// retrier repeats API calls that failed with a transient error.
-	retrier common.Retrier
 
 	// cache keeps the values read by this client, so several references to one secret version cost one
 	// API call. Like the in-client cache of the aws provider it lives for one reconcile (a client is
 	// built per reconcile), so it never outlives a secret rotation by more than that and is not the
-	// per-secret TTL cache of the store spec. Only successful reads are cached.
-	mu    sync.Mutex
+	// per-secret TTL cache of the store spec. Only successful reads are cached. ESO calls the methods
+	// of a client sequentially and does not change the returned values in place.
 	cache map[cacheKey][]byte
-	loads singleflight.Group
 }
 
 // cacheKey identifies a secret version; the latest version is "latest" whether it was requested
@@ -94,16 +85,8 @@ type cacheKey struct {
 	version string
 }
 
-// checkAuth drops the cached token if the API rejected it, either with HTTP 401 or with status_text
-// UNAUTHORIZED under another code: the token may have been revoked before its expiry, and reusing it
-// would fail every sync until it expires.
-func (c *Client) checkAuth(err error) {
-	if c.onUnauthorized == nil {
-		return
-	}
-	if errors.Is(err, secretsmanagererrors.ErrAuthTokenUnathorized) || errors.Is(err, secretsmanagererrors.ErrUnauthorizedStatusText) {
-		c.onUnauthorized()
-	}
+func newClient(api secretsAPI) *Client {
+	return &Client{api: api, cache: map[cacheKey][]byte{}}
 }
 
 // GetSecret returns the secret value, or one JSON property of it.
@@ -169,66 +152,35 @@ func (c *Client) fetch(ctx context.Context, ref esv1.ExternalSecretDataRemoteRef
 		version = strconv.FormatUint(number, 10)
 	}
 	id := cacheKey{key: ref.Key, version: version}
-	if value, ok := c.cached(id); ok {
+	if value, ok := c.cache[id]; ok {
 		log.V(1).Info("Re-using the secret read earlier by this client", "key", ref.Key, "version", version)
 		return value, nil
 	}
-	loaded, err, _ := c.loads.Do(id.key+"\x00"+id.version, func() (any, error) {
-		if value, ok := c.cached(id); ok {
-			return value, nil
-		}
-		value, err := c.load(ctx, ref.Key, latest, number)
-		if err != nil {
-			return nil, err
-		}
-		c.mu.Lock()
-		if c.cache == nil {
-			c.cache = map[cacheKey][]byte{}
-		}
-		c.cache[id] = value
-		c.mu.Unlock()
-		return bytes.Clone(value), nil
-	})
+	value, err := c.load(ctx, ref.Key, latest, number)
 	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(loaded.([]byte)), nil
+	c.cache[id] = value
+	return value, nil
 }
 
-// cached returns a copy of the cached value, so a caller cannot change what the next one reads.
-func (c *Client) cached(id cacheKey) ([]byte, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	value, ok := c.cache[id]
-	return bytes.Clone(value), ok
-}
-
-// load reads and decodes one secret version from the API, repeating the call on transient errors.
+// load reads and decodes one secret version from the API.
 func (c *Client) load(ctx context.Context, key string, latest bool, number uint64) ([]byte, error) {
 	var (
 		version secrets.SecretVersion
 		err     error
 	)
 	if latest {
-		err = c.retrier.Do(ctx, CallSelectelGet, func() error {
-			var secret secrets.Secret
-			var callErr error
-			secret, callErr = c.api.Get(ctx, key)
-			metrics.ObserveAPICall(ProviderSelectel, CallSelectelGet, callErr)
-			version = secret.Version
-			return callErr
-		})
+		var secret secrets.Secret
+		secret, err = c.api.Get(ctx, key)
+		metrics.ObserveAPICall(ProviderSelectel, CallSelectelGet, err)
+		version = secret.Version
 	} else {
-		err = c.retrier.Do(ctx, CallSelectelGetVer, func() error {
-			var callErr error
-			version, callErr = c.api.GetVersion(ctx, key, number)
-			metrics.ObserveAPICall(ProviderSelectel, CallSelectelGetVer, callErr)
-			return callErr
-		})
+		version, err = c.api.GetVersion(ctx, key, number)
+		metrics.ObserveAPICall(ProviderSelectel, CallSelectelGetVer, err)
 	}
 	if err != nil {
-		c.checkAuth(err)
-		if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
+		if isSecretNotFound(err) {
 			return nil, esv1.NoSecretErr
 		}
 		return nil, fmt.Errorf("selectel: failed to get secret %q: %w", key, err)
@@ -240,7 +192,19 @@ func (c *Client) load(ctx context.Context, key string, latest bool, number uint6
 	return value, nil
 }
 
-// Validate checks the credentials and access by listing the secrets.
+// isSecretNotFound reports whether the API has no such secret. The SDK issues the token within the same
+// call and reports a 404 of Keystone, e.g. for a wrong authURL, with the same error. Only the
+// description tells them apart, and taking it for a missing secret could delete the target Secret.
+func isSecretNotFound(err error) bool {
+	var smErr secretsmanagererrors.Error
+	if errors.As(err, &smErr) && strings.HasPrefix(smErr.Desc, "keystone:") {
+		return false
+	}
+	return errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText)
+}
+
+// Validate checks the credentials and access by listing the secrets. NewClient sends no requests,
+// so this is the only check that the credentials are valid and Secrets Manager is accessible.
 func (c *Client) Validate() (esv1.ValidationResult, error) {
 	if _, err := c.list(context.Background()); err != nil {
 		return esv1.ValidationResultError, err
@@ -248,17 +212,11 @@ func (c *Client) Validate() (esv1.ValidationResult, error) {
 	return esv1.ValidationResultReady, nil
 }
 
-// list returns the keys of the project secrets, repeating the call on transient errors.
+// list returns the keys of the project secrets.
 func (c *Client) list(ctx context.Context) (secrets.Secrets, error) {
-	var list secrets.Secrets
-	err := c.retrier.Do(ctx, CallSelectelListSecrets, func() error {
-		var callErr error
-		list, callErr = c.api.List(ctx)
-		metrics.ObserveAPICall(ProviderSelectel, CallSelectelListSecrets, callErr)
-		return callErr
-	})
+	list, err := c.api.List(ctx)
+	metrics.ObserveAPICall(ProviderSelectel, CallSelectelListSecrets, err)
 	if err != nil {
-		c.checkAuth(err)
 		return secrets.Secrets{}, fmt.Errorf("selectel: failed to list secrets: %w", err)
 	}
 	return list, nil
@@ -319,8 +277,8 @@ func (c *Client) GetAllSecrets(ctx context.Context, ref esv1.ExternalSecretFind)
 	return data, nil
 }
 
-// Close is a no-op: the HTTP client is shared between clients and keeps its idle connections
-// for reuse.
+// Close is a no-op: the SDK client is shared between clients, the provider closes its idle
+// connections when it evicts it.
 func (c *Client) Close(_ context.Context) error {
 	return nil
 }

@@ -22,15 +22,11 @@ import (
 
 // SelectelProvider configures a store to sync secrets using the Selectel Secrets Manager provider.
 type SelectelProvider struct {
-	// AuthURL is the Keystone endpoint used to obtain a token.
+	// AuthURL is the Keystone endpoint used to obtain a token. The address of Secrets Manager
+	// is taken from the service catalog of Keystone.
 	// Defaults to https://cloud.api.selcloud.ru/identity/v3.
 	// +optional
 	AuthURL string `json:"authURL,omitempty"`
-
-	// APIURL is the Selectel Secrets Manager endpoint.
-	// Defaults to https://cloud.api.selcloud.ru/secrets-manager/.
-	// +optional
-	APIURL string `json:"apiURL,omitempty"`
 
 	// ProjectID is the project the token is scoped to.
 	// +kubebuilder:validation:MinLength=1
@@ -43,12 +39,12 @@ type SelectelProvider struct {
 	// Auth contains the references to the service user credentials.
 	Auth SelectelAuth `json:"auth"`
 
-	// PEM encoded CA bundle used to validate the TLS certificates of authURL and apiURL.
+	// PEM encoded CA bundle used to validate the TLS certificates of authURL and of Secrets Manager.
 	// If not set the system root certificates are used to validate the TLS connection.
 	// +optional
 	CABundle []byte `json:"caBundle,omitempty"`
 
-	// The provider for the CA bundle to use to validate the TLS certificates of authURL and apiURL.
+	// The provider for the CA bundle to use to validate the TLS certificates of authURL and of Secrets Manager.
 	// +optional
 	CAProvider *CAProvider `json:"caProvider,omitempty"`
 }

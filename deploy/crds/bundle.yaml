@@ -7678,11 +7678,6 @@ spec:
                           description: AccountID is the Selectel account ID, used as the domain name of the service user.
                           minLength: 1
                           type: string
-                        apiURL:
-                          description: |-
-                            APIURL is the Selectel Secrets Manager endpoint.
-                            Defaults to https://cloud.api.selcloud.ru/secrets-manager/.
-                          type: string
                         auth:
                           description: Auth contains the references to the service user credentials.
                           properties:
@@ -7750,17 +7745,18 @@ spec:
                           type: object
                         authURL:
                           description: |-
-                            AuthURL is the Keystone endpoint used to obtain a token.
+                            AuthURL is the Keystone endpoint used to obtain a token. The address of Secrets Manager
+                            is taken from the service catalog of Keystone.
                             Defaults to https://cloud.api.selcloud.ru/identity/v3.
                           type: string
                         caBundle:
                           description: |-
-                            PEM encoded CA bundle used to validate the TLS certificates of authURL and apiURL.
+                            PEM encoded CA bundle used to validate the TLS certificates of authURL and of Secrets Manager.
                             If not set the system root certificates are used to validate the TLS connection.
                           format: byte
                           type: string
                         caProvider:
-                          description: The provider for the CA bundle to use to validate the TLS certificates of authURL and apiURL.
+                          description: The provider for the CA bundle to use to validate the TLS certificates of authURL and of Secrets Manager.
                           properties:
                             key:
                               description: The key where the CA certificate can be found in the Secret or ConfigMap.
@@ -16917,11 +16913,6 @@ spec:
                           description: AccountID is the Selectel account ID, used as the domain name of the service user.
                           minLength: 1
                           type: string
-                        apiURL:
-                          description: |-
-                            APIURL is the Selectel Secrets Manager endpoint.
-                            Defaults to https://cloud.api.selcloud.ru/secrets-manager/.
-                          type: string
                         auth:
                           description: Auth contains the references to the service user credentials.
                           properties:
@@ -16989,17 +16980,18 @@ spec:
                           type: object
                         authURL:
                           description: |-
-                            AuthURL is the Keystone endpoint used to obtain a token.
+                            AuthURL is the Keystone endpoint used to obtain a token. The address of Secrets Manager
+                            is taken from the service catalog of Keystone.
                             Defaults to https://cloud.api.selcloud.ru/identity/v3.
                           type: string
                         caBundle:
                           description: |-
-                            PEM encoded CA bundle used to validate the TLS certificates of authURL and apiURL.
+                            PEM encoded CA bundle used to validate the TLS certificates of authURL and of Secrets Manager.
                             If not set the system root certificates are used to validate the TLS connection.
                           format: byte
                           type: string
                         caProvider:
-                          description: The provider for the CA bundle to use to validate the TLS certificates of authURL and apiURL.
+                          description: The provider for the CA bundle to use to validate the TLS certificates of authURL and of Secrets Manager.
                           properties:
                             key:
                               description: The key where the CA certificate can be found in the Secret or ConfigMap.
