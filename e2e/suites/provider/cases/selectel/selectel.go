@@ -19,7 +19,6 @@ package selectel
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -34,23 +33,11 @@ import (
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 )
 
-var cleanupOnce sync.Once
-
 // The provider is read-only: PushSecret cases are not run. It finds secrets by name only, so the
 // find cases by tags and by path are not run either.
 var _ = ginkgo.Describe("[selectel]", ginkgo.Label("selectel"), func() {
 	f := framework.New("eso-selectel")
-
-	// Initialization is deferred so that assertions work.
-	provider := &secretStoreProvider{}
-
-	ginkgo.BeforeEach(func() {
-		cfg, err := loadConfigFromEnv()
-		gomega.Expect(err).ToNot(gomega.HaveOccurred())
-		provider.init(cfg)
-		cleanupOnce.Do(provider.cleanup)
-		createResources(ginkgo.GinkgoT().Context(), f, cfg)
-	})
+	provider := newFromEnv(f)
 
 	ginkgo.DescribeTable("sync secrets", framework.TableFuncWithExternalSecret(f, provider),
 		ginkgo.Entry(common.SimpleDataSync(f)),

@@ -28,9 +28,8 @@ type config struct {
 	password  string
 	accountID string
 	projectID string
-	// authURL and apiURL are optional: the defaults of the provider are used when empty.
+	// authURL is optional: the default Selectel Keystone is used when empty.
 	authURL string
-	apiURL  string
 }
 
 func loadConfigFromEnv() (*config, error) {
@@ -51,7 +50,6 @@ func loadConfigFromEnv() (*config, error) {
 		*field.dst = value
 	}
 	cfg.authURL = os.Getenv("SELECTEL_AUTH_URL")
-	cfg.apiURL = os.Getenv("SELECTEL_API_URL")
 	return &cfg, nil
 }
 

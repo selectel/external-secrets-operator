@@ -33,94 +33,63 @@ import (
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
 	"github.com/external-secrets/external-secrets/providers/v1/selectel/common"
-	"github.com/external-secrets/external-secrets/runtime/cache"
 )
 
 const (
-	// defaultAuthURL is the Keystone endpoint the provider falls back to for an empty authURL.
-	defaultAuthURL  = "https://cloud.api.selcloud.ru/identity/v3"
 	credsSecretName = "selectel-creds"
 	callTimeout     = time.Minute
 )
 
+// setupRetryPolicy rides out transient failures of the calls that prepare the test data. The SDK
+// does not repeat a POST on a server error, as it may have been applied.
+var setupRetryPolicy = secretsmanager.RetryPolicy{MaxRetries: 4, Interval: time.Second}
+
 type secretStoreProvider struct {
-	api secrets.Service
+	api *secrets.Service
 	cfg *config
 }
 
-func (p *secretStoreProvider) init(cfg *config) {
-	p.cfg = cfg
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-	defer cancel()
+// newFromEnv configures the provider with the SELECTEL_* environment variables. They are checked only
+// before a spec: the test tree is also built when the suite is not selected and they are not set.
+func newFromEnv(f *framework.Framework) *secretStoreProvider {
+	cfg, cfgErr := loadConfigFromEnv()
+	p := &secretStoreProvider{cfg: cfg}
 
-	// The provider is read-only, so the test data is written with the SDK directly,
-	// authorized with the same Keystone token source as the provider. The e2e setup is not a store,
-	// so it caches its client and token under a key of its own.
-	setup := common.StoreRef{Key: cache.Key{Name: "e2e-setup", Kind: "selectel-e2e"}}
-	httpClient, err := common.NewHTTPClient(setup, nil)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	token, err := common.Tokens().Token(ctx, setup, common.Credentials{
-		AuthURL:   authURL(cfg),
-		AccountID: cfg.accountID,
-		ProjectID: cfg.projectID,
-		Username:  cfg.username,
-		Password:  cfg.password,
-	}, httpClient)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot get a Keystone token with SELECTEL_* credentials")
-
-	opts := []secretsmanager.ClientOption{
-		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{KeystoneToken: token}),
-		secretsmanager.WithCustomHTTPClient(httpClient),
-	}
-	if cfg.apiURL != "" {
-		opts = append(opts, secretsmanager.WithCustomURLSecrets(cfg.apiURL))
-	}
-	sdk, err := secretsmanager.New(opts...)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	p.api = *sdk.Secrets
-}
-
-// authURL returns the Keystone endpoint; empty means the default of the provider.
-func authURL(cfg *config) string {
-	if cfg.authURL != "" {
-		return cfg.authURL
-	}
-	return defaultAuthURL
-}
-
-// cleanup prevents accumulation of secrets after aborted runs: it removes test secrets
-// older than staleAge only, so secrets of parallel processes are not touched.
-func (p *secretStoreProvider) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-	defer cancel()
-	var list secrets.Secrets
-	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "list secrets", "-", func(ctx context.Context) error {
-		var err error
-		list, err = p.api.List(ctx)
-		return err
-	})
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot list secrets")
-	now := time.Now()
-	for _, key := range list.Keys {
-		if isStale(key.Name, key.Metadata.CreatedAt, now) {
-			p.DeleteSecret(key.Name)
+	ginkgo.BeforeEach(func() {
+		gomega.Expect(cfgErr).ToNot(gomega.HaveOccurred())
+		// One client per process, so that its token is shared between the specs.
+		if p.api == nil {
+			p.api = newSecretsAPI(cfg)
 		}
-	}
+		createResources(ginkgo.GinkgoT().Context(), f, cfg)
+	})
+	return p
+}
+
+// newSecretsAPI returns the SDK client that writes the test data: the provider is read-only.
+func newSecretsAPI(cfg *config) *secrets.Service {
+	httpClient, err := common.NewHTTPClient(nil)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	sdk, err := secretsmanager.New(
+		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUser: &secretsmanager.ServiceUserCredentials{
+			AuthURL:   cfg.authURL,
+			AccountID: cfg.accountID,
+			ProjectID: cfg.projectID,
+			Username:  cfg.username,
+			Password:  cfg.password,
+		}}),
+		secretsmanager.WithCustomHTTPClient(httpClient),
+		secretsmanager.WithRetryPolicy(setupRetryPolicy),
+	)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	return sdk.Secrets
 }
 
 func (p *secretStoreProvider) CreateSecret(key string, val framework.SecretEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	attempts := 0
-	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "create secret", key, func(ctx context.Context) error {
-		attempts++
-		err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
-		// A 5xx may be returned after the secret was stored: the repeated create then conflicts.
-		if attempts > 1 && errors.Is(err, secretsmanagererrors.ErrConflictStatusText) {
-			return nil
-		}
-		return err
-	})
+	err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create secret %q", key)
 }
 
@@ -128,24 +97,18 @@ func (p *secretStoreProvider) CreateSecret(key string, val framework.SecretEntry
 func (p *secretStoreProvider) CreateVersion(key, value string) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "create version", key, func(ctx context.Context) error {
-		_, err := p.api.CreateVersion(ctx, key, value, true)
-		return err
-	})
+	_, err := p.api.CreateVersion(ctx, key, value, true)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create version of secret %q", key)
 }
 
 func (p *secretStoreProvider) DeleteSecret(key string) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	err := retryAPI(ctx, ginkgo.GinkgoWriter, defaultRetryPolicy, "delete secret", key, func(ctx context.Context) error {
-		err := p.api.Delete(ctx, key)
-		// NOT_FOUND also covers a repeat after a 5xx that had deleted the secret.
-		if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
-			return nil
-		}
-		return err
-	})
+	err := p.api.Delete(ctx, key)
+	// NOT_FOUND also covers a repeated DELETE whose first response was lost.
+	if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
+		return
+	}
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot delete secret %q", key)
 }
 
@@ -161,7 +124,6 @@ func createResources(ctx context.Context, f *framework.Framework, cfg *config) {
 
 	spec := &esv1.SelectelProvider{
 		AuthURL:   cfg.authURL,
-		APIURL:    cfg.apiURL,
 		ProjectID: cfg.projectID,
 		AccountID: cfg.accountID,
 		Auth:      credsAuth(),
@@ -201,7 +163,6 @@ func createInvalidPasswordStore(ctx context.Context, f *framework.Framework, cfg
 
 	spec := &esv1.SelectelProvider{
 		AuthURL:   cfg.authURL,
-		APIURL:    cfg.apiURL,
 		ProjectID: cfg.projectID,
 		AccountID: cfg.accountID,
 		Auth: esv1.SelectelAuth{SecretRef: esv1.SelectelAuthSecretRef{
