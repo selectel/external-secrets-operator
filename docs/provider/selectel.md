@@ -10,8 +10,13 @@ The provider is **read-only**.
 The provider authenticates as a Selectel service user with the Keystone password grant. The token is scoped to the
 project set in `projectID`, and the `accountID` is used as the domain of the service user.
 
-The issued token is cached and renewed shortly before it expires, or dropped when Selectel rejects it. A changed
-password produces a new token on the next sync.
+The token is issued on the first request to Selectel, cached and renewed 5 minutes before it expires. If Secrets
+Manager rejects a token, for example a revoked one, the provider gets a new token and repeats the request once within
+the same sync, whatever the `retrySettings` of the store are. A changed password produces a new token on the next sync.
+
+The address of Secrets Manager is not configured in the store: it is the public URL of the `secrets-manager` service in
+the service catalog that Keystone returns with the token. If the catalog has no such URL, or has different ones,
+requests fail with a `CANNOT_FORMAT_ENDPOINT` error.
 
 ### Preparing access
 
@@ -57,23 +62,23 @@ The secret key is the `key` of the `ExternalSecret` data, see [ExternalSecret](#
 {% include 'selectel-secret-store.yaml' %}
 ```
 
-| Field                      | Description                                                                                                      |
-|----------------------------|------------------------------------------------------------------------------------------------------------------|
-| `accountID`                | Selectel account ID. Used as the domain name of the service user. Required.                                      |
-| `projectID`                | ID of the project the token is scoped to. Required.                                                              |
-| `auth.secretRef.username`  | Reference to the `Secret` key with the service user name. Required.                                              |
-| `auth.secretRef.password`  | Reference to the `Secret` key with the service user password. Required.                                          |
-| `authURL`                  | Keystone endpoint. Defaults to `https://cloud.api.selcloud.ru/identity/v3`.                                      |
-| `apiURL`                   | Secrets Manager endpoint. Defaults to `https://cloud.api.selcloud.ru/secrets-manager/`.                          |
-| `caBundle`                 | Base64 encoded PEM CA bundle used to verify the TLS certificates of `authURL` and `apiURL`. Optional.            |
-| `caProvider`               | Reads the CA bundle from a `Secret` or a `ConfigMap`. Optional.                                                  |
+| Field                     | Description                                                                                                 |
+|---------------------------|-------------------------------------------------------------------------------------------------------------|
+| `accountID`               | Selectel account ID. Used as the domain name of the service user. Required.                                 |
+| `projectID`               | ID of the project the token is scoped to. Required.                                                         |
+| `auth.secretRef.username` | Reference to the `Secret` key with the service user name. Required.                                         |
+| `auth.secretRef.password` | Reference to the `Secret` key with the service user password. Required.                                     |
+| `authURL`                 | Keystone endpoint. Defaults to `https://cloud.api.selcloud.ru/identity/v3`.                                 |
+| `caBundle`                | Base64 encoded PEM CA bundle used to verify the TLS certificates of Keystone and Secrets Manager. Optional. |
+| `caProvider`              | Reads the CA bundle from a `Secret` or a `ConfigMap`. Optional.                                             |
 
 For a `ClusterSecretStore`, set `namespace` in `username` and `password` references, see
 [ClusterSecretStore](#clustersecretstore).
 
-Set `caBundle` or `caProvider` when `authURL` or `apiURL` points to an endpoint with a certificate issued by a private
-CA. The bundle replaces the system roots for both Keystone and Secrets Manager requests. For a `ClusterSecretStore`,
-`caProvider.namespace` is required. Requests to Keystone and Secrets Manager time out after 5 seconds.
+Set `caBundle` or `caProvider` when Keystone at `authURL`, or Secrets Manager at the address from its service catalog,
+has a certificate issued by a private CA. The bundle replaces the system roots for both Keystone and Secrets Manager
+requests. For a `ClusterSecretStore`, `caProvider.namespace` is required. Requests to Keystone and Secrets Manager time
+out after 5 seconds.
 
 The store validation lists the secrets of the project, so the service user needs permission to do that.
 
@@ -229,17 +234,17 @@ is skipped: the other matching secrets are still synced, and the next refresh li
 
 ## Retries
 
-The provider honors the `retrySettings` of the store. A Keystone token request, `Get` and `List` calls to the
-Secrets Manager API are repeated when they fail with HTTP 429 (too many requests), a 5xx error or a network
-error, but not with other 4xx errors, when the secret is not found or when the TLS certificate of the endpoint fails
-verification. Pending retries stop when the sync is canceled.
-
-A 5xx response is repeated when it is empty or carries a plain text body, or when the Secrets Manager reports
-`INTERNAL_SERVER_ERROR`. A 5xx response with a JSON error body and a status text unknown to the SDK is not repeated:
-the SDK does not keep its HTTP status code.
+The provider honors the `retrySettings` of the store. Keystone token requests and the `Get` and `List` calls to the
+Secrets Manager API are repeated when they fail with HTTP 429 (too many requests), a 5xx error, whatever its body, or a
+network error. Other 4xx errors, a missing secret among them, are not retried, and neither are certificate errors or
+TLS alerts sent by the server. Pending retries stop when the sync is canceled.
 
 * `maxRetries` is the number of retries after the first attempt. The default is `2`; `0` turns retries off.
 * `retryInterval` is the fixed pause between attempts, a Go duration such as `500ms`. The default is `1s`.
+
+The lookup of the Secrets Manager address in the service catalog, which requests a token when there is none, and the API
+request itself count their retries separately, so one call may make up to `maxRetries` retries for each. The repeat with
+a new token after a rejected one does not count towards `maxRetries`.
 
 ## Limitations
 
