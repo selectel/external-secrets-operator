@@ -332,8 +332,10 @@ func TestGetSecretBackendErrorsAreNotNoSecret(t *testing.T) {
 		"internal":     secretsmanagererrors.Error{Err: secretsmanagererrors.ErrInternalErrorStatusText},
 		"unauthorized": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrAuthTokenUnathorized},
 		// Keystone answers 404 for a wrong authURL: the secret must not be taken for deleted.
-		"keystone not found": secretsmanagererrors.Error{
-			Err: secretsmanagererrors.ErrNotFoundStatusText, Desc: "keystone: HTTP status 404",
+		"keystone not found": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrUnexpectedResponse},
+		// A 404 of a gateway matches both errors.
+		"gateway not found": secretsmanagererrors.Error{
+			Err: errors.Join(secretsmanagererrors.ErrNotFoundStatusText, secretsmanagererrors.ErrUnexpectedResponse),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

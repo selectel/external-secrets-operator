@@ -16,7 +16,8 @@ the same sync, whatever the `retrySettings` of the store are. A changed password
 
 The address of Secrets Manager is not configured in the store: it is the public URL of the `secrets-manager` service in
 the service catalog that Keystone returns with the token. If the catalog has no such URL, or has different ones,
-requests fail with a `CANNOT_FORMAT_ENDPOINT` error.
+requests fail with a `CANNOT_FORMAT_ENDPOINT` error. The error is written to the controller logs, the status of the
+store only carries a general message.
 
 ### Preparing access
 

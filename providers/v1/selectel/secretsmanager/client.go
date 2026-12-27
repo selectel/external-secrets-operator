@@ -192,15 +192,12 @@ func (c *Client) load(ctx context.Context, key string, latest bool, number uint6
 	return value, nil
 }
 
-// isSecretNotFound reports whether the API has no such secret. The SDK issues the token within the same
-// call and reports a 404 of Keystone, e.g. for a wrong authURL, with the same error. Only the
-// description tells them apart, and taking it for a missing secret could delete the target Secret.
+// isSecretNotFound reports whether the API has no such secret. A 404 of a gateway, or of Keystone
+// which the SDK calls within the same request, is an unexpected response: taking it for a missing
+// secret could delete the target Secret.
 func isSecretNotFound(err error) bool {
-	var smErr secretsmanagererrors.Error
-	if errors.As(err, &smErr) && strings.HasPrefix(smErr.Desc, "keystone:") {
-		return false
-	}
-	return errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText)
+	return errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) &&
+		!errors.Is(err, secretsmanagererrors.ErrUnexpectedResponse)
 }
 
 // Validate checks the credentials and access by listing the secrets. NewClient sends no requests,

@@ -48,6 +48,9 @@ type fakeCloud struct {
 	secrets  map[string]string
 	versions map[string]map[int]string
 	failures []int // statuses of the next API requests
+	// brokenRead, when set, answers instead of the API to the reads of a secret, not to the listing.
+	brokenRead   http.HandlerFunc
+	keystoneGone bool // token requests are answered with 404
 }
 
 const (
@@ -118,7 +121,15 @@ func (c *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rest == "" {
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
+		keys := []map[string]string{}
+		for name := range c.secrets {
+			keys = append(keys, map[string]string{"name": name})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+		return
+	}
+	if c.brokenRead != nil {
+		c.brokenRead(w, r)
 		return
 	}
 	parts := strings.Split(rest, "/")
@@ -143,6 +154,10 @@ func (c *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 
 func (c *fakeCloud) issueToken(w http.ResponseWriter, r *http.Request) {
 	c.issued++
+	if c.keystoneGone {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	if !strings.Contains(string(body), `"password":"`+password+`"`) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -269,9 +284,62 @@ func TestSDKClientWrongAuthURLIsNotNoSecret(t *testing.T) {
 	cloud := startFakeCloud(t)
 	store := cloud.store()
 	store.Spec.Provider.Selectel.AuthURL = cloud.server.URL + "/wrong"
+	client := cloud.client(t, NewProvider(), store)
 
-	_, err := cloud.client(t, NewProvider(), store).GetSecret(context.Background(), remoteRef("plain", "", ""))
+	for _, version := range []string{"", "7"} {
+		_, err := client.GetSecret(context.Background(), remoteRef("plain", version, ""))
 
-	require.ErrorIs(t, err, secretsmanagererrors.ErrNotFoundStatusText)
-	assert.NotErrorIs(t, err, esv1.NoSecretErr)
+		require.ErrorIs(t, err, secretsmanagererrors.ErrUnexpectedResponse)
+		assert.NotErrorIs(t, err, esv1.NoSecretErr)
+	}
+}
+
+// A 404 that is not an answer of the API must not read as a deleted secret: with deletionPolicy
+// Delete that would remove the target Secret, and find would silently return fewer keys.
+func TestSDKClientUnexpectedNotFoundIsNotNoSecret(t *testing.T) {
+	for name, brokenRead := range map[string]func(c *fakeCloud) http.HandlerFunc{
+		"text of a gateway": func(*fakeCloud) http.HandlerFunc {
+			return http.NotFound
+		},
+		"empty body of a gateway": func(*fakeCloud) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }
+		},
+		// The API rejects the token and Keystone has no address to issue the next one.
+		"Keystone": func(c *fakeCloud) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) {
+				c.keystoneGone = true
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for read, call := range map[string]func(esv1.SecretsClient) error{
+				"latest": func(client esv1.SecretsClient) error {
+					_, err := client.GetSecret(context.Background(), remoteRef("plain", "", ""))
+					return err
+				},
+				"by number": func(client esv1.SecretsClient) error {
+					_, err := client.GetSecret(context.Background(), remoteRef("plain", "7", ""))
+					return err
+				},
+				"find": func(client esv1.SecretsClient) error {
+					data, err := client.GetAllSecrets(context.Background(),
+						esv1.ExternalSecretFind{Name: &esv1.FindName{RegExp: ".*"}})
+					assert.Empty(t, data)
+					return err
+				},
+			} {
+				t.Run(read, func(t *testing.T) {
+					cloud := startFakeCloud(t)
+					cloud.secrets["plain"] = "plain-value"
+					cloud.brokenRead = brokenRead(cloud)
+
+					err := call(cloud.client(t, NewProvider(), cloud.store()))
+
+					require.ErrorIs(t, err, secretsmanagererrors.ErrUnexpectedResponse)
+					assert.NotErrorIs(t, err, esv1.NoSecretErr)
+				})
+			}
+		})
+	}
 }
