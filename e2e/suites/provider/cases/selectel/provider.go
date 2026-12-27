@@ -87,18 +87,38 @@ func newSecretsAPI(cfg *config) *secrets.Service {
 }
 
 func (p *secretStoreProvider) CreateSecret(key string, val framework.SecretEntry) {
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-	defer cancel()
-	err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create secret %q", key)
+	attempts := 0
+	eventuallyWritten(func(ctx context.Context) error {
+		attempts++
+		err := p.api.Create(ctx, secrets.UserSecret{Key: key, Value: val.Value})
+		// The failed attempt before this one may have stored the secret.
+		if attempts > 1 && errors.Is(err, secretsmanagererrors.ErrConflictStatusText) {
+			return nil
+		}
+		return err
+	}, "cannot create secret %q", key)
 }
 
 // CreateVersion adds a new current version to an existing secret.
 func (p *secretStoreProvider) CreateVersion(key, value string) {
+	eventuallyWritten(func(ctx context.Context) error {
+		_, err := p.api.CreateVersion(ctx, key, value, true)
+		return err
+	}, "cannot create version of secret %q", key)
+}
+
+// eventuallyWritten repeats a write that failed with a server error. The API answers some of them with
+// a 5xx, and the SDK does not repeat a POST because it may apply the change twice, which is harmless here.
+func eventuallyWritten(write func(ctx context.Context) error, description ...any) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	_, err := p.api.CreateVersion(ctx, key, value, true)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create version of secret %q", key)
+	gomega.Eventually(ctx, func(ctx context.Context) error {
+		err := write(ctx)
+		if err != nil && !errors.Is(err, secretsmanagererrors.ErrInternalErrorStatusText) {
+			return gomega.StopTrying("the error is final").Wrap(err)
+		}
+		return err
+	}).WithPolling(time.Second).Should(gomega.Succeed(), description...)
 }
 
 func (p *secretStoreProvider) DeleteSecret(key string) {
