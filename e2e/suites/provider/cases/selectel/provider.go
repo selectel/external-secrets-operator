@@ -106,7 +106,9 @@ func (p *secretStoreProvider) DeleteSecret(key string) {
 	defer cancel()
 	err := p.api.Delete(ctx, key)
 	// NOT_FOUND also covers a repeated DELETE whose first response was lost.
-	if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) {
+	// A 404 that is not an answer of the API leaves the secret in the project.
+	if errors.Is(err, secretsmanagererrors.ErrNotFoundStatusText) &&
+		!errors.Is(err, secretsmanagererrors.ErrUnexpectedResponse) {
 		return
 	}
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot delete secret %q", key)
