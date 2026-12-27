@@ -335,7 +335,8 @@ func TestGetSecretBackendErrorsAreNotNoSecret(t *testing.T) {
 		"keystone not found": secretsmanagererrors.Error{Err: secretsmanagererrors.ErrUnexpectedResponse},
 		// A 404 of a gateway matches both errors.
 		"gateway not found": secretsmanagererrors.Error{
-			Err: errors.Join(secretsmanagererrors.ErrNotFoundStatusText, secretsmanagererrors.ErrUnexpectedResponse),
+			Err:   secretsmanagererrors.ErrNotFoundStatusText,
+			Cause: secretsmanagererrors.ErrUnexpectedResponse,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
