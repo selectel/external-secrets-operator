@@ -28,7 +28,7 @@ import (
 
 const errSelectelProvider = "selectel provider: %w"
 
-// ValidateSpec validates the settings every Selectel store shares: project, account, CA, URLs
+// ValidateSpec validates the settings every Selectel store shares: project, account, CA, authURL
 // and the references to the credentials secret.
 func ValidateSpec(store esv1.GenericStore, spec *esv1.SelectelProvider) error {
 	if spec.ProjectID == "" {
