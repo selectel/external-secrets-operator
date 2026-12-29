@@ -188,7 +188,7 @@ func newSDKClient(
 	user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
 ) (secretsAPI, error) {
 	sdk, err := secretsmanager.New(
-		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUser: &user}),
+		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUserCredentials: &user}),
 		secretsmanager.WithCustomHTTPClient(httpClient),
 		secretsmanager.WithRetryPolicy(policy),
 	)

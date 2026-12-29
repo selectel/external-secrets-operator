@@ -72,7 +72,7 @@ func newSecretsAPI(cfg *config) *secrets.Service {
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 	sdk, err := secretsmanager.New(
-		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUser: &secretsmanager.ServiceUserCredentials{
+		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUserCredentials: &secretsmanager.ServiceUserCredentials{
 			AuthURL:   cfg.authURL,
 			AccountID: cfg.accountID,
 			ProjectID: cfg.projectID,
