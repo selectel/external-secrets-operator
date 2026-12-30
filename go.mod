@@ -379,7 +379,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/scaleway/scaleway-sdk-go v1.43.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/selectel/secretsmanager-go v0.4.0 // indirect
+	github.com/selectel/secretsmanager-go v0.5.0 // indirect
 	github.com/sethvargo/go-password v0.4.0 // indirect
 	github.com/shopspring/decimal v1.6.0 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect

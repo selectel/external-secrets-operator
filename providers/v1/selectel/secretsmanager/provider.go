@@ -42,12 +42,11 @@ var _ esv1.Provider = &Provider{}
 const clientCacheSize = 1 << 9
 
 // newSecretsAPI builds the Secrets Manager SDK client of a service user.
-type newSecretsAPI func(
-	user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
-) (secretsAPI, error)
+type newSecretsAPI func(key clientKey, httpClient *http.Client) (secretsAPI, error)
 
 // clientKey is everything an SDK client is built from: a change of any of it gets a new client.
 type clientKey struct {
+	authURL  string // empty means the default Keystone of the SDK
 	user     secretsmanager.ServiceUserCredentials
 	caBundle string
 	policy   secretsmanager.RetryPolicy
@@ -147,7 +146,7 @@ func (p *Provider) NewClient(
 	if err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
-	api, err := p.secretsClient(clientKey{user: user, caBundle: string(caBundle), policy: policy})
+	api, err := p.secretsClient(clientKey{authURL: spec.AuthURL, user: user, caBundle: string(caBundle), policy: policy})
 	if err != nil {
 		return nil, fmt.Errorf(errSelectelProvider, err)
 	}
@@ -165,7 +164,7 @@ func (p *Provider) secretsClient(key clientKey) (secretsAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	api, err := p.newAPI(key.user, key.policy, httpClient)
+	api, err := p.newAPI(key, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -184,13 +183,12 @@ func getSpec(store esv1.GenericStore) (*esv1.SelectelProvider, error) {
 	return spec.Provider.Selectel, nil
 }
 
-func newSDKClient(
-	user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
-) (secretsAPI, error) {
+func newSDKClient(key clientKey, httpClient *http.Client) (secretsAPI, error) {
 	sdk, err := secretsmanager.New(
-		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUserCredentials: &user}),
+		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUserCredentials: &key.user}),
+		secretsmanager.WithAuthURL(key.authURL),
 		secretsmanager.WithCustomHTTPClient(httpClient),
-		secretsmanager.WithRetryPolicy(policy),
+		secretsmanager.WithRetryPolicy(key.policy),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Secrets Manager client: %w", err)

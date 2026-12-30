@@ -73,12 +73,12 @@ func newSecretsAPI(cfg *config) *secrets.Service {
 
 	sdk, err := secretsmanager.New(
 		secretsmanager.WithAuthOpts(&secretsmanager.AuthOpts{ServiceUserCredentials: &secretsmanager.ServiceUserCredentials{
-			AuthURL:   cfg.authURL,
 			AccountID: cfg.accountID,
 			ProjectID: cfg.projectID,
 			Username:  cfg.username,
 			Password:  cfg.password,
 		}}),
+		secretsmanager.WithAuthURL(cfg.authURL),
 		secretsmanager.WithCustomHTTPClient(httpClient),
 		secretsmanager.WithRetryPolicy(setupRetryPolicy),
 	)

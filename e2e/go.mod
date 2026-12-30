@@ -71,7 +71,7 @@ require (
 	github.com/onsi/gomega v1.45.1
 	github.com/oracle/oci-go-sdk/v65 v65.134.0
 	github.com/scaleway/scaleway-sdk-go v1.43.0
-	github.com/selectel/secretsmanager-go v0.4.0
+	github.com/selectel/secretsmanager-go v0.5.0
 	gitlab.com/gitlab-org/api/client-go v1.46.0
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/api v0.319.0

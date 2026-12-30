@@ -31,8 +31,7 @@ import (
 )
 
 // ResolveCredentials reads the username and password from the secrets referenced by spec and returns
-// the service user credentials for the SDK. An empty authURL is passed as is: the SDK knows the
-// default Selectel Keystone.
+// the service user credentials for the SDK.
 func ResolveCredentials(
 	ctx context.Context, spec *esv1.SelectelProvider, storeKind, namespace string, kube client.Client,
 ) (secretsmanager.ServiceUserCredentials, error) {
@@ -49,7 +48,6 @@ func ResolveCredentials(
 		return none, fmt.Errorf(errSelectelProvider, errors.New("username and password must not be empty"))
 	}
 	return secretsmanager.ServiceUserCredentials{
-		AuthURL:   spec.AuthURL,
 		AccountID: spec.AccountID,
 		ProjectID: spec.ProjectID,
 		Username:  username,

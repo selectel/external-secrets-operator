@@ -171,8 +171,7 @@ func TestValidateStore(t *testing.T) {
 
 // recordedClient is what the provider built one SDK client from.
 type recordedClient struct {
-	user       secretsmanager.ServiceUserCredentials
-	policy     secretsmanager.RetryPolicy
+	key        clientKey
 	httpClient *http.Client
 }
 
@@ -180,10 +179,8 @@ type recordedClient struct {
 func recordingProvider() (*Provider, *[]recordedClient) {
 	built := &[]recordedClient{}
 	provider := newProvider(clientCacheSize)
-	provider.newAPI = func(
-		user secretsmanager.ServiceUserCredentials, policy secretsmanager.RetryPolicy, httpClient *http.Client,
-	) (secretsAPI, error) {
-		*built = append(*built, recordedClient{user: user, policy: policy, httpClient: httpClient})
+	provider.newAPI = func(key clientKey, httpClient *http.Client) (secretsAPI, error) {
+		*built = append(*built, recordedClient{key: key, httpClient: httpClient})
 		return &fakeAPI{}, nil
 	}
 	return provider, built
@@ -209,10 +206,24 @@ func TestNewClient(t *testing.T) {
 	require.Len(t, *built, 1)
 	assert.Equal(t, secretsmanager.ServiceUserCredentials{
 		AccountID: "123456", ProjectID: "project-1", Username: "svc", Password: "pa55",
-	}, (*built)[0].user, "an empty authURL is left to the SDK default")
+	}, (*built)[0].key.user)
+	assert.Empty(t, (*built)[0].key.authURL, "an empty authURL is left to the SDK default")
 	assert.Equal(t, secretsmanager.RetryPolicy{
 		MaxRetries: common.DefaultMaxRetries, Interval: common.DefaultRetryInterval,
-	}, (*built)[0].policy)
+	}, (*built)[0].key.policy)
+}
+
+func TestNewClientPassesAuthURL(t *testing.T) {
+	provider, built := recordingProvider()
+	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
+	spec := validSpec()
+	spec.AuthURL = "https://keystone.example.com/v3"
+
+	_, err := provider.NewClient(context.Background(), secretStore(spec), kube, testNamespace)
+
+	require.NoError(t, err)
+	require.Len(t, *built, 1)
+	assert.Equal(t, spec.AuthURL, (*built)[0].key.authURL)
 }
 
 // sdkAPI returns the SDK client behind a provider client.
@@ -364,9 +375,7 @@ func TestNewClientErrors(t *testing.T) {
 	t.Run("SDK client failure is not cached", func(t *testing.T) {
 		provider, _ := recordingProvider()
 		calls := 0
-		provider.newAPI = func(
-			secretsmanager.ServiceUserCredentials, secretsmanager.RetryPolicy, *http.Client,
-		) (secretsAPI, error) {
+		provider.newAPI = func(clientKey, *http.Client) (secretsAPI, error) {
 			calls++
 			return nil, errors.New("sdk failure")
 		}
@@ -455,8 +464,8 @@ func TestNewClientClusterSecretStoreReadsCredentialsFromRefNamespace(t *testing.
 
 		require.NoError(t, err)
 		require.Len(t, *built, 1)
-		assert.Equal(t, "cluster-svc", (*built)[0].user.Username)
-		assert.Equal(t, "pa55", (*built)[0].user.Password)
+		assert.Equal(t, "cluster-svc", (*built)[0].key.user.Username)
+		assert.Equal(t, "pa55", (*built)[0].key.user.Password)
 	})
 	t.Run("reference without namespace", func(t *testing.T) {
 		_, err := provider.NewClient(context.Background(), clusterStore(validSpec()), kube, "app-ns")
