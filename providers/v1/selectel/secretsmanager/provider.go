@@ -52,19 +52,13 @@ type clientKey struct {
 	policy   secretsmanager.RetryPolicy
 }
 
-// sdkClient is a cached SDK client and the HTTP client it sends requests with.
-type sdkClient struct {
-	api        secretsAPI
-	httpClient *http.Client
-}
-
 // Provider implements the Selectel Secrets Manager provider.
 type Provider struct {
 	newAPI newSecretsAPI
 
 	// clients keeps the SDK clients, which hold the Keystone token, so that it is reused across
 	// reconciliations.
-	clients *lru.Cache[clientKey, sdkClient]
+	clients *lru.Cache[clientKey, secretsAPI]
 	mu      sync.Mutex // makes the lookup and the creation of a client one step
 }
 
@@ -74,9 +68,7 @@ func NewProvider() esv1.Provider {
 }
 
 func newProvider(size int) *Provider {
-	clients, err := lru.NewWithEvict(size, func(_ clientKey, client sdkClient) {
-		client.httpClient.CloseIdleConnections()
-	})
+	clients, err := lru.New[clientKey, secretsAPI](size)
 	if err != nil {
 		panic(fmt.Sprintf("selectel provider: client cache: %v", err)) // only a non-positive size
 	}
@@ -158,7 +150,7 @@ func (p *Provider) secretsClient(key clientKey) (secretsAPI, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cached, ok := p.clients.Get(key); ok {
-		return cached.api, nil
+		return cached, nil
 	}
 	httpClient, err := common.NewHTTPClient([]byte(key.caBundle))
 	if err != nil {
@@ -168,7 +160,7 @@ func (p *Provider) secretsClient(key clientKey) (secretsAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.clients.Add(key, sdkClient{api: api, httpClient: httpClient})
+	p.clients.Add(key, api)
 	return api, nil
 }
 

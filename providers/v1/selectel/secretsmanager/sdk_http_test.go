@@ -58,19 +58,11 @@ const (
 	password = "pa55"
 )
 
-// newFakeCloud returns a cloud that is not started yet.
-func newFakeCloud(t *testing.T) *fakeCloud {
-	t.Helper()
-	c := &fakeCloud{secrets: map[string]string{}, versions: map[string]map[int]string{}}
-	c.server = httptest.NewUnstartedServer(http.HandlerFunc(c.handle))
-	t.Cleanup(c.server.Close)
-	return c
-}
-
 func startFakeCloud(t *testing.T) *fakeCloud {
 	t.Helper()
-	c := newFakeCloud(t)
-	c.server.Start()
+	c := &fakeCloud{secrets: map[string]string{}, versions: map[string]map[int]string{}}
+	c.server = httptest.NewServer(http.HandlerFunc(c.handle))
+	t.Cleanup(c.server.Close)
 	return c
 }
 

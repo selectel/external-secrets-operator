@@ -20,13 +20,10 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/selectel/secretsmanager-go"
 	"github.com/stretchr/testify/assert"
@@ -319,33 +316,6 @@ func TestNewClientBuildsNewSDKClientForChangedSettings(t *testing.T) {
 			assert.Len(t, *built, 2)
 		})
 	}
-}
-
-func TestEvictedSDKClientClosesIdleConnections(t *testing.T) {
-	var closed atomic.Int32
-	sm := newFakeCloud(t)
-	sm.server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			closed.Add(1)
-		}
-	}
-	sm.server.Start()
-	provider := newProvider(1)
-	kube := clientfake.NewClientBuilder().WithObjects(credsSecret()).Build()
-
-	client, err := provider.NewClient(context.Background(), sm.store(), kube, testNamespace)
-	require.NoError(t, err)
-	_, err = client.Validate()
-	require.NoError(t, err)
-	require.Zero(t, closed.Load(), "the connection stays open for the next request")
-
-	evicting := sm.store()
-	evicting.Spec.Provider.Selectel.ProjectID = "project-2"
-	_, err = provider.NewClient(context.Background(), evicting, kube, testNamespace)
-	require.NoError(t, err)
-
-	assert.Eventually(t, func() bool { return closed.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-		"the idle connection of the evicted client is closed")
 }
 
 func TestNewClientErrors(t *testing.T) {

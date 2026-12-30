@@ -274,8 +274,7 @@ func (c *Client) GetAllSecrets(ctx context.Context, ref esv1.ExternalSecretFind)
 	return data, nil
 }
 
-// Close is a no-op: the SDK client is shared between clients, the provider closes its idle
-// connections when it evicts it.
+// Close is a no-op: the SDK client is shared between clients and outlives them.
 func (c *Client) Close(_ context.Context) error {
 	return nil
 }
